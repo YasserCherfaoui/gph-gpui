@@ -6,13 +6,14 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use editor::{is_rtl_line, EditorBuffer};
 use gpui::{
-    div, point, prelude::*, px, rgb, size, App, Bounds, ClipboardItem, Context, FocusHandle,
-    FontWeight, KeyDownEvent, PathPromptOptions, SharedString, TitlebarOptions, Window,
-    WindowBounds, WindowOptions,
+    div, img, point, prelude::*, px, rgb, size, App, Bounds, ClipboardItem, Context, FocusHandle,
+    FontWeight, Image, ImageFormat, KeyDownEvent, ObjectFit, PathPromptOptions, SharedString,
+    TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use gph_core::index::IndexedNote;
 use gph_core::{parse_hex_color, Index, NoteLinks, SearchHit, TagCount, ThemeConfig, ThemeMode, Vault};
@@ -1328,154 +1329,72 @@ impl GrapheneApp {
                     let code_bg = if self.dark_mode { CODE_BG } else { 0xf4f6fa };
                     let border_col = pal.border;
                     match gph_mermaid::parse(&source) {
-                        Some(gph_mermaid::Diagram::Flowchart(fc)) => {
-                            let layout = gph_mermaid::layout_flowchart(&fc);
-                            let is_horiz = fc.dir == gph_mermaid::FlowDir::Horizontal;
+                        Some(diagram) => {
+                            let kind = match &diagram {
+                                gph_mermaid::Diagram::Flowchart(fc) => format!(
+                                    "flowchart ({} nodes, {} edges)",
+                                    fc.nodes.len(),
+                                    fc.edges.len()
+                                ),
+                                gph_mermaid::Diagram::Sequence(s) => format!(
+                                    "sequenceDiagram ({} participants, {} messages)",
+                                    s.participants.len(),
+                                    s.messages.len()
+                                ),
+                                gph_mermaid::Diagram::State(s) => {
+                                    format!("stateDiagram ({} transitions)", s.transitions.len())
+                                }
+                                gph_mermaid::Diagram::Pie(p) => {
+                                    format!("pie ({} slices)", p.slices.len())
+                                }
+                                gph_mermaid::Diagram::Class(c) => {
+                                    format!("classDiagram ({} classes)", c.classes.len())
+                                }
+                                gph_mermaid::Diagram::Er(e) => {
+                                    format!("erDiagram ({} entities)", e.entities.len())
+                                }
+                                gph_mermaid::Diagram::Gantt(g) => {
+                                    format!("gantt ({} tasks)", g.tasks.len())
+                                }
+                                gph_mermaid::Diagram::GitGraph(gg) => {
+                                    format!("gitGraph ({} commits)", gg.commits.len())
+                                }
+                                gph_mermaid::Diagram::Mindmap(m) => {
+                                    format!("mindmap ({} nodes)", m.nodes.len())
+                                }
+                                gph_mermaid::Diagram::Timeline(tl) => {
+                                    format!("timeline ({} periods)", tl.entries.len())
+                                }
+                                gph_mermaid::Diagram::Journey(j) => {
+                                    format!("journey ({} steps)", j.tasks.len())
+                                }
+                            };
+                            let svg_theme = gph_mermaid::SvgTheme {
+                                bg: format!("#{code_bg:06x}"),
+                                surface: format!("#{:06x}", pal.bg_elev),
+                                node_fill: format!("#{:06x}", pal.bg_active),
+                                border: format!("#{:06x}", pal.accent),
+                                text: format!("#{:06x}", pal.text),
+                                accent: format!("#{:06x}", pal.accent_bright),
+                                muted: format!("#{:06x}", pal.muted),
+                                note_fill: if self.dark_mode {
+                                    "#3a3220".to_string()
+                                } else {
+                                    "#fef9c3".to_string()
+                                },
+                                note_border: if self.dark_mode {
+                                    "#d9a441".to_string()
+                                } else {
+                                    "#ca8a04".to_string()
+                                },
+                            };
+                            let svg = gph_mermaid::render_svg_themed(&diagram, &svg_theme);
+                            let image = Arc::new(Image::from_bytes(
+                                ImageFormat::Svg,
+                                svg.into_bytes(),
+                            ));
                             div()
-                                .p_4()
-                                .rounded_md()
-                                .bg(rgb(code_bg))
-                                .border_1()
-                                .border_color(rgb(border_col))
-                                .flex()
-                                .flex_col()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(pal.tag))
-                                        .child(SharedString::from(format!(
-                                            "mermaid · flowchart ({} nodes, {} edges)",
-                                            fc.nodes.len(),
-                                            fc.edges.len()
-                                        ))),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .when(is_horiz, |d| d.flex_row().items_center().flex_wrap())
-                                        .when(!is_horiz, |d| d.flex_col().items_start())
-                                        .gap_3()
-                                        .children(layout.layers.into_iter().enumerate().map(|(li, layer)| {
-                                            div()
-                                                .flex()
-                                                .when(is_horiz, |d| d.flex_col())
-                                                .when(!is_horiz, |d| d.flex_row().flex_wrap())
-                                                .gap_2()
-                                                .children(layer.into_iter().map(|n| {
-                                                    let radius = match n.shape {
-                                                        gph_mermaid::NodeShape::Rounded => 10.0,
-                                                        gph_mermaid::NodeShape::Stadium
-                                                        | gph_mermaid::NodeShape::Circle => 18.0,
-                                                        _ => 4.0,
-                                                    };
-                                                    div()
-                                                        .px_3()
-                                                        .py_1()
-                                                        .rounded(px(radius))
-                                                        .bg(rgb(pal.bg_active))
-                                                        .border_1()
-                                                        .border_color(rgb(if li == 0 {
-                                                            pal.accent
-                                                        } else {
-                                                            pal.tag
-                                                        }))
-                                                        .text_color(rgb(pal.text))
-                                                        .text_xs()
-                                                        .child(SharedString::from(n.label))
-                                                }))
-                                        })),
-                                )
-                                .when(!fc.edges.is_empty(), |el| {
-                                    el.child(
-                                        div().flex().flex_wrap().gap_2().children(
-                                            fc.edges.into_iter().map(|e| {
-                                                let fl = fc
-                                                    .nodes
-                                                    .get(&e.from)
-                                                    .map(|n| n.label.as_str())
-                                                    .unwrap_or(&e.from);
-                                                let tl = fc
-                                                    .nodes
-                                                    .get(&e.to)
-                                                    .map(|n| n.label.as_str())
-                                                    .unwrap_or(&e.to);
-                                                let txt = match e.label {
-                                                    Some(l) => format!("{fl} → ({l}) → {tl}"),
-                                                    None => format!("{fl} → {tl}"),
-                                                };
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(rgb(pal.muted))
-                                                    .child(SharedString::from(txt))
-                                            }),
-                                        ),
-                                    )
-                                })
-                                .into_any_element()
-                        }
-                        Some(gph_mermaid::Diagram::Sequence(seq)) => div()
-                            .p_4()
-                            .rounded_md()
-                            .bg(rgb(code_bg))
-                            .border_1()
-                            .border_color(rgb(border_col))
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(div().text_xs().text_color(rgb(pal.tag)).child("mermaid · sequenceDiagram"))
-                            .child(div().flex().flex_wrap().gap_2().children(
-                                seq.participants.into_iter().map(|p| {
-                                    div()
-                                        .px_3()
-                                        .py_1()
-                                        .rounded_md()
-                                        .bg(rgb(pal.bg_active))
-                                        .border_1()
-                                        .border_color(rgb(pal.accent))
-                                        .text_xs()
-                                        .text_color(rgb(pal.text))
-                                        .child(SharedString::from(p.label))
-                                }),
-                            ))
-                            .children(seq.messages.into_iter().map(|m| {
-                                let arr = if m.dashed { "⇢" } else { "→" };
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(pal.text))
-                                    .child(SharedString::from(format!("{} {arr} {} : {}", m.from, m.to, m.text)))
-                            }))
-                            .into_any_element(),
-                        Some(gph_mermaid::Diagram::State(st)) => div()
-                            .p_4()
-                            .rounded_md()
-                            .bg(rgb(code_bg))
-                            .border_1()
-                            .border_color(rgb(border_col))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(div().text_xs().text_color(rgb(pal.tag)).child("mermaid · stateDiagram"))
-                            .children(st.transitions.into_iter().map(|t| {
-                                let txt = match t.label {
-                                    Some(l) => format!("{}  →  {}  :  {l}", t.from, t.to),
-                                    None => format!("{}  →  {}", t.from, t.to),
-                                };
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_sm()
-                                    .bg(rgb(pal.bg_active))
-                                    .text_xs()
-                                    .text_color(rgb(pal.text))
-                                    .child(SharedString::from(txt))
-                            }))
-                            .into_any_element(),
-                        Some(gph_mermaid::Diagram::Pie(pie)) => {
-                            let total: f64 = pie.slices.iter().map(|s| s.value).sum::<f64>().max(1.0);
-                            let colors = [0x8b5cf6_u32, 0x60a5fa, 0x34d399, 0xfbbf24, 0xf87171, 0xf472b6];
-                            div()
-                                .p_4()
+                                .p_3()
                                 .rounded_md()
                                 .bg(rgb(code_bg))
                                 .border_1()
@@ -1483,21 +1402,20 @@ impl GrapheneApp {
                                 .flex()
                                 .flex_col()
                                 .gap_2()
-                                .child(div().text_xs().text_color(rgb(pal.tag)).child("mermaid · pie"))
-                                .when_some(pie.title, |el, t| {
-                                    el.child(div().font_weight(FontWeight::SEMIBOLD).text_color(rgb(pal.text)).child(SharedString::from(t)))
-                                })
-                                .children(pie.slices.into_iter().enumerate().map(|(i, s)| {
-                                    let pct = s.value / total;
-                                    let bar_w = (pct * 220.0) as f32;
+                                .overflow_hidden()
+                                .child(
                                     div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(div().h(px(12.)).w(px(bar_w.max(4.0))).rounded_sm().bg(rgb(colors[i % colors.len()])))
-                                        .child(div().text_xs().text_color(rgb(pal.text)).child(SharedString::from(format!("{} ({:.1}%)", s.label, pct * 100.0))))
-                                }))
+                                        .text_xs()
+                                        .text_color(rgb(pal.tag))
+                                        .child(SharedString::from(format!("mermaid · {kind}"))),
+                                )
+                                .child(
+                                    div().w_full().overflow_hidden().child(
+                                        img(image)
+                                            .max_w_full()
+                                            .object_fit(ObjectFit::Contain),
+                                    ),
+                                )
                                 .into_any_element()
                         }
                         None => div()
@@ -1515,9 +1433,13 @@ impl GrapheneApp {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(pal.tag))
-                                    .child("mermaid (unsupported diagram type — showing source)"),
+                                    .child("mermaid (unsupported diagram syntax — showing source)"),
                             )
-                            .child(div().text_color(rgb(pal.muted)).child(SharedString::from(source)))
+                            .child(
+                                div()
+                                    .text_color(rgb(pal.muted))
+                                    .child(SharedString::from(source)),
+                            )
                             .into_any_element(),
                     }
                 }
