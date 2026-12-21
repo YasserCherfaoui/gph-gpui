@@ -16,7 +16,7 @@ use gpui::{
     WindowBounds, WindowOptions,
 };
 use gph_core::index::IndexedNote;
-use gph_core::{Index, NoteLinks, SearchHit, TagCount, Vault};
+use gph_core::{parse_hex_color, Index, NoteLinks, SearchHit, TagCount, ThemeConfig, ThemeMode, Vault};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use preview::{parse_preview_blocks, InlineSpan, PreviewBlock};
 
@@ -45,6 +45,23 @@ struct Palette {
 }
 
 impl Palette {
+    fn from_config(cfg: &ThemeConfig) -> Self {
+        let fallback = match cfg.mode {
+            ThemeMode::Dark => Self::dark(),
+            ThemeMode::Light => Self::light(),
+        };
+        let p = cfg.active_palette();
+        Self {
+            bg: parse_hex_color(&p.bg).unwrap_or(fallback.bg),
+            bg_elev: parse_hex_color(&p.bg_elev).unwrap_or(fallback.bg_elev),
+            bg_active: parse_hex_color(&p.bg_active).unwrap_or(fallback.bg_active),
+            border: parse_hex_color(&p.border).unwrap_or(fallback.border),
+            text: parse_hex_color(&p.text).unwrap_or(fallback.text),
+            muted: parse_hex_color(&p.muted).unwrap_or(fallback.muted),
+            accent: parse_hex_color(&p.accent).unwrap_or(fallback.accent),
+        }
+    }
+
     fn dark() -> Self {
         Self {
             bg: BG,
@@ -111,6 +128,8 @@ struct GrapheneApp {
     switcher_query: String,
     switcher_selected: usize,
     sort_mode: SortMode,
+    theme_config: ThemeConfig,
+    show_settings: bool,
     dark_mode: bool,
     show_left: bool,
     show_right: bool,
@@ -155,6 +174,9 @@ impl GrapheneApp {
     fn new(vault: Vault, index: Index, cx: &mut Context<Self>) -> Self {
         let notes = index.list_notes().unwrap_or_default();
         let tags = index.list_tags().unwrap_or_default();
+        let theme_config = ThemeConfig::load_for_vault(vault.root());
+        let dark_mode = theme_config.mode == ThemeMode::Dark;
+        let font_size = theme_config.typography.font_size.clamp(11.0, 24.0);
         let (watcher, watch_rx) = spawn_vault_watcher(vault.root());
         let mut app = Self {
             vault,
@@ -175,10 +197,12 @@ impl GrapheneApp {
             switcher_query: String::new(),
             switcher_selected: 0,
             sort_mode: SortMode::Alpha,
-            dark_mode: true,
+            theme_config,
+            show_settings: false,
+            dark_mode,
             show_left: true,
             show_right: true,
-            font_size: 14.0,
+            font_size,
             confirm_delete: false,
             ac_selected: 0,
             last_edit_at: None,
@@ -229,6 +253,36 @@ impl GrapheneApp {
         .detach();
 
         app
+    }
+
+    fn apply_theme_preset(&mut self, preset: &str) {
+        match ThemeConfig::from_preset(preset) {
+            Ok(cfg) => {
+                self.dark_mode = cfg.mode == ThemeMode::Dark;
+                self.font_size = cfg.typography.font_size.clamp(11.0, 24.0);
+                let target = ThemeConfig::vault_theme_path(self.vault.root());
+                match cfg.save_to(&target) {
+                    Ok(()) => self.status = format!("Applied preset '{}' -> .gph/theme.toml", cfg.name),
+                    Err(err) => self.status = format!("Theme save error: {err}"),
+                }
+                self.theme_config = cfg;
+            }
+            Err(err) => self.status = format!("Theme error: {err}"),
+        }
+    }
+
+    fn save_current_theme(&mut self) {
+        self.theme_config.mode = if self.dark_mode {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        self.theme_config.typography.font_size = self.font_size;
+        let target = ThemeConfig::vault_theme_path(self.vault.root());
+        match self.theme_config.save_to(&target) {
+            Ok(()) => self.status = format!("Saved theme to {}", target.display()),
+            Err(err) => self.status = format!("Theme save error: {err}"),
+        }
     }
 
     fn reload_metadata(&mut self) {
@@ -298,6 +352,9 @@ impl GrapheneApp {
         self.watch_rx = watch_rx;
         self.vault = vault;
         self.index = index;
+        self.theme_config = ThemeConfig::load_for_vault(self.vault.root());
+        self.dark_mode = self.theme_config.mode == ThemeMode::Dark;
+        self.font_size = self.theme_config.typography.font_size.clamp(11.0, 24.0);
         self.collapsed_folders.clear();
         self.search_query.clear();
         self.search_hits.clear();
@@ -1334,11 +1391,9 @@ fn line_tint(line: &str) -> u32 {
 
 impl Render for GrapheneApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let pal = if self.dark_mode {
-            Palette::dark()
-        } else {
-            Palette::light()
-        };
+        let pal = Palette::from_config(&self.theme_config);
+        let ribbon_bg = parse_hex_color(&self.theme_config.active_palette().ribbon_bg)
+            .unwrap_or(if self.dark_mode { 0x141417 } else { 0xececf1 });
         let active_path = self.active_path.clone();
         let search_focused = self.focus_area == FocusArea::Search;
         let new_note_focused = self.focus_area == FocusArea::NewNote;
@@ -1371,7 +1426,6 @@ impl Render for GrapheneApp {
             None => "No note selected".to_string(),
         };
 
-        let ribbon_bg = if self.dark_mode { 0x141417 } else { 0xececf1 };
         let md_text = self.buffer.to_markdown();
         let word_count = md_text.split_whitespace().count();
         let char_count = md_text.chars().count();
@@ -1534,8 +1588,24 @@ impl Render for GrapheneApp {
                         ribbon_btn("rb-theme", if self.dark_mode { "☀" } else { "☾" }, pal.muted)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dark_mode = !this.dark_mode;
+                                this.theme_config.mode = if this.dark_mode {
+                                    ThemeMode::Dark
+                                } else {
+                                    ThemeMode::Light
+                                };
                                 cx.notify();
                             })),
+                    )
+                    .child(
+                        ribbon_btn(
+                            "rb-settings",
+                            "⚙",
+                            if self.show_settings { pal.accent } else { pal.muted },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_settings = !this.show_settings;
+                            cx.notify();
+                        })),
                     ),
             )
             // Left sidebar
@@ -1706,6 +1776,69 @@ impl Render for GrapheneApp {
                                         }))
                                         .child(SharedString::from(n.path))
                                 })),
+                        )
+                    })
+                    .when(self.show_settings, |el| {
+                        let preset_buttons = ["obsidian", "paper", "nord", "catppuccin"]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, p)| {
+                                let name = p;
+                                action_btn(
+                                    match i {
+                                        0 => "th-obs",
+                                        1 => "th-pap",
+                                        2 => "th-nrd",
+                                        _ => "th-cat",
+                                    },
+                                    name,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.apply_theme_preset(name);
+                                    cx.notify();
+                                }))
+                            });
+                        el.child(
+                            div()
+                                .p_2()
+                                .rounded_md()
+                                .bg(rgb(pal.bg))
+                                .border_1()
+                                .border_color(rgb(pal.accent))
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("Theme (.gph/theme.toml)"),
+                                )
+                                .child(div().flex().flex_wrap().gap_1().children(preset_buttons))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(action_btn("th-save", "Save Theme").on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.save_current_theme();
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(action_btn("th-dec", "A-").on_click(cx.listener(
+                                            |this, _, _, cx| {
+                                                this.font_size = (this.font_size - 1.0).max(11.0);
+                                                cx.notify();
+                                            },
+                                        )))
+                                        .child(action_btn("th-inc", "A+").on_click(cx.listener(
+                                            |this, _, _, cx| {
+                                                this.font_size = (this.font_size + 1.0).min(24.0);
+                                                cx.notify();
+                                            },
+                                        ))),
+                                ),
                         )
                     })
                     .child(
