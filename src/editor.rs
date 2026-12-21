@@ -227,7 +227,129 @@ impl EditorBuffer {
     pub fn insert_newline(&mut self) {
         self.push_undo();
         self.delete_selection_inner();
+        let prefix = self.current_list_continuation();
+        if let Some(ListContinuation::Clear) = prefix {
+            self.lines[self.cursor.row].clear();
+            self.cursor.col = 0;
+            self.dirty = true;
+            return;
+        }
         self.insert_newline_inner();
+        if let Some(ListContinuation::Insert(p)) = prefix {
+            for ch in p.chars() {
+                self.insert_char_inner(ch);
+            }
+        }
+    }
+
+    fn current_list_continuation(&self) -> Option<ListContinuation> {
+        let line = &self.lines[self.cursor.row];
+        let trimmed = line.trim_start();
+        let indent_len = line.len() - trimmed.len();
+        let indent = &line[..indent_len];
+
+        for marker in ["- [ ] ", "- [x] ", "- [X] ", "- ", "* "] {
+            if let Some(rest) = trimmed.strip_prefix(marker) {
+                if rest.trim().is_empty() {
+                    return Some(ListContinuation::Clear);
+                }
+                let next_marker = if marker.starts_with("- [") {
+                    "- [ ] "
+                } else {
+                    marker
+                };
+                return Some(ListContinuation::Insert(format!("{indent}{next_marker}")));
+            }
+        }
+
+        // Ordered list: e.g. "1. item" -> "2. "
+        let digits_len = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
+        if digits_len > 0 {
+            let after_digits = &trimmed[digits_len..];
+            if let Some(rest) = after_digits.strip_prefix(". ") {
+                if rest.trim().is_empty() {
+                    return Some(ListContinuation::Clear);
+                }
+                if let Ok(num) = trimmed[..digits_len].parse::<usize>() {
+                    return Some(ListContinuation::Insert(format!("{indent}{}. ", num + 1)));
+                }
+            }
+        }
+        None
+    }
+
+    /// Wrap the active selection (or insert empty pair and place cursor inside) with `delim`.
+    pub fn wrap_selection(&mut self, delim: &str) {
+        self.push_undo();
+        if let Some(selected) = self.selected_text() {
+            self.delete_selection_inner();
+            let wrapped = format!("{delim}{selected}{delim}");
+            for ch in wrapped.chars() {
+                self.insert_char_inner(ch);
+            }
+        } else {
+            let pair = format!("{delim}{delim}");
+            for ch in pair.chars() {
+                self.insert_char_inner(ch);
+            }
+            let delim_chars = delim.chars().count();
+            self.cursor.col = self.cursor.col.saturating_sub(delim_chars);
+        }
+    }
+
+    /// Toggle a Markdown task checkbox (`- [ ]` <-> `- [x]`) on the active line.
+    pub fn toggle_checkbox_on_active_line(&mut self) {
+        let line = &self.lines[self.cursor.row];
+        let replaced = if let Some(pos) = line.find("- [ ]") {
+            let mut s = line.clone();
+            s.replace_range(pos..pos + 5, "- [x]");
+            Some(s)
+        } else if let Some(pos) = line.find("- [x]") {
+            let mut s = line.clone();
+            s.replace_range(pos..pos + 5, "- [ ]");
+            Some(s)
+        } else if let Some(pos) = line.find("- [X]") {
+            let mut s = line.clone();
+            s.replace_range(pos..pos + 5, "- [ ]");
+            Some(s)
+        } else {
+            None
+        };
+        if let Some(next) = replaced {
+            self.push_undo();
+            self.lines[self.cursor.row] = next;
+            self.dirty = true;
+        }
+    }
+
+    /// If the cursor is right inside an unclosed `[[query`, return the query text after `[[`.
+    pub fn wiki_link_query(&self) -> Option<String> {
+        let (before, _) = self.split_active_line();
+        let open = before.rfind("[[")?;
+        let after_open = &before[open + 2..];
+        if after_open.contains("]]") || after_open.contains('\n') {
+            return None;
+        }
+        Some(after_open.to_string())
+    }
+
+    /// Replace the active `[[query` prefix before the cursor with `[[target]]`.
+    pub fn insert_wiki_link_completion(&mut self, target: &str) {
+        let (before, _) = self.split_active_line();
+        let Some(open_byte) = before.rfind("[[") else {
+            return;
+        };
+        let open_char = before[..open_byte].chars().count();
+        self.push_undo();
+        self.anchor = Some(Cursor {
+            row: self.cursor.row,
+            col: open_char,
+        });
+        self.delete_selection_inner();
+        let text = format!("[[{target}]]");
+        for ch in text.chars() {
+            self.insert_char_inner(ch);
+        }
     }
 
     fn insert_newline_inner(&mut self) {
@@ -448,6 +570,27 @@ impl EditorBuffer {
     }
 }
 
+enum ListContinuation {
+    Clear,
+    Insert(String),
+}
+
+/// Heuristic: returns true when the first strong directional letter in `line` is Arabic/Hebrew.
+pub fn is_rtl_line(line: &str) -> bool {
+    for ch in line.chars() {
+        if ('\u{0590}'..='\u{08FF}').contains(&ch)
+            || ('\u{FB1D}'..='\u{FDFF}').contains(&ch)
+            || ('\u{FE70}'..='\u{FEFF}').contains(&ch)
+        {
+            return true;
+        }
+        if ch.is_ascii_alphabetic() {
+            return false;
+        }
+    }
+    false
+}
+
 fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
     s.char_indices()
         .nth(char_idx)
@@ -512,5 +655,33 @@ mod tests {
         assert_eq!(buf.lines, vec!["one two "]);
         buf.move_word_left(false);
         assert_eq!(buf.cursor.col, 4);
+    }
+
+    #[test]
+    fn wrap_smart_list_checkbox_and_rtl() {
+        let mut buf = EditorBuffer::from_markdown("word");
+        buf.select_all();
+        buf.wrap_selection("**");
+        assert_eq!(buf.lines, vec!["**word**"]);
+
+        let mut list = EditorBuffer::from_markdown("- [ ] first");
+        list.move_end(false);
+        list.insert_newline();
+        assert_eq!(list.lines, vec!["- [ ] first", "- [ ] "]);
+        list.insert_newline();
+        assert_eq!(list.lines, vec!["- [ ] first", ""]);
+
+        list.cursor.row = 0;
+        list.toggle_checkbox_on_active_line();
+        assert_eq!(list.lines[0], "- [x] first");
+
+        assert!(is_rtl_line("مرحبا بالعالم"));
+        assert!(!is_rtl_line("Hello world"));
+
+        let mut wl = EditorBuffer::from_markdown("See [[Arch");
+        wl.move_end(false);
+        assert_eq!(wl.wiki_link_query().as_deref(), Some("Arch"));
+        wl.insert_wiki_link_completion("Architecture");
+        assert_eq!(wl.lines, vec!["See [[Architecture]]"]);
     }
 }

@@ -6,9 +6,9 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use editor::EditorBuffer;
+use editor::{is_rtl_line, EditorBuffer};
 use gpui::{
     div, prelude::*, px, rgb, size, App, Bounds, ClipboardItem, Context, FocusHandle, FontWeight,
     KeyDownEvent, PathPromptOptions, SharedString, TitlebarOptions, Window, WindowBounds,
@@ -17,7 +17,7 @@ use gpui::{
 use gph_core::index::IndexedNote;
 use gph_core::{Index, NoteLinks, SearchHit, TagCount, Vault};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
-use preview::{extract_wiki_targets, parse_preview_blocks, PreviewBlock};
+use preview::{parse_preview_blocks, InlineSpan, PreviewBlock};
 
 const BG: u32 = 0x0f1117;
 const BG_ELEV: u32 = 0x161922;
@@ -64,6 +64,8 @@ struct GrapheneApp {
     new_note_title: String,
     rename_input: String,
     confirm_delete: bool,
+    ac_selected: usize,
+    last_edit_at: Option<Instant>,
     view_mode: ViewMode,
     focus_area: FocusArea,
     focus_handle: FocusHandle,
@@ -119,6 +121,8 @@ impl GrapheneApp {
             new_note_title: String::new(),
             rename_input: String::new(),
             confirm_delete: false,
+            ac_selected: 0,
+            last_edit_at: None,
             view_mode: ViewMode::Split,
             focus_area: FocusArea::Editor,
             focus_handle: cx.focus_handle(),
@@ -130,19 +134,31 @@ impl GrapheneApp {
             app.open_note(&first);
         }
 
-        // Poll file-watcher events cleanly without blocking the UI thread.
+        // Poll file-watcher events & debounced auto-save without blocking the UI thread.
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
-                .timer(Duration::from_millis(600))
+                .timer(Duration::from_millis(250))
                 .await;
             let ok = this
                 .update(cx, |app, cx| {
+                    let mut dirty_ui = false;
                     let mut changed = false;
                     while app.watch_rx.try_recv().is_ok() {
                         changed = true;
                     }
                     if changed {
                         app.reload_metadata();
+                        dirty_ui = true;
+                    }
+                    if app.buffer.dirty {
+                        if let Some(at) = app.last_edit_at {
+                            if at.elapsed() >= Duration::from_millis(700) {
+                                app.save_active_note();
+                                dirty_ui = true;
+                            }
+                        }
+                    }
+                    if dirty_ui {
                         cx.notify();
                     }
                 })
@@ -274,6 +290,7 @@ impl GrapheneApp {
             return;
         }
         self.buffer.mark_clean();
+        self.last_edit_at = None;
         self.reload_metadata();
         self.status = format!("Saved {path}");
     }
@@ -409,6 +426,37 @@ impl GrapheneApp {
         }
     }
 
+    fn autocomplete_suggestions(&self) -> Vec<(String, String)> {
+        let Some(query) = self.buffer.wiki_link_query() else {
+            return Vec::new();
+        };
+        let q = query.trim().to_lowercase();
+        self.notes
+            .iter()
+            .filter(|n| {
+                if q.is_empty() {
+                    return true;
+                }
+                n.title.to_lowercase().contains(&q) || n.path.to_lowercase().contains(&q)
+            })
+            .take(8)
+            .map(|n| {
+                let target = n
+                    .path
+                    .strip_suffix(".md")
+                    .unwrap_or(&n.path)
+                    .to_string();
+                (target, n.title.clone())
+            })
+            .collect()
+    }
+
+    fn mark_edited(&mut self) {
+        if self.buffer.dirty {
+            self.last_edit_at = Some(Instant::now());
+        }
+    }
+
     fn grouped_notes(&self) -> BTreeMap<String, Vec<IndexedNote>> {
         let mut groups: BTreeMap<String, Vec<IndexedNote>> = BTreeMap::new();
         for note in &self.notes {
@@ -436,6 +484,30 @@ impl GrapheneApp {
                 }
                 "s" => {
                     self.save_active_note();
+                    cx.notify();
+                    return;
+                }
+                "b" if self.focus_area == FocusArea::Editor => {
+                    self.buffer.wrap_selection("**");
+                    self.mark_edited();
+                    cx.notify();
+                    return;
+                }
+                "i" if self.focus_area == FocusArea::Editor => {
+                    self.buffer.wrap_selection("*");
+                    self.mark_edited();
+                    cx.notify();
+                    return;
+                }
+                "e" if self.focus_area == FocusArea::Editor => {
+                    self.buffer.wrap_selection("`");
+                    self.mark_edited();
+                    cx.notify();
+                    return;
+                }
+                "/" if self.focus_area == FocusArea::Editor => {
+                    self.buffer.toggle_checkbox_on_active_line();
+                    self.mark_edited();
                     cx.notify();
                     return;
                 }
@@ -565,6 +637,31 @@ impl GrapheneApp {
                 if self.view_mode == ViewMode::Preview {
                     return;
                 }
+                let suggestions = self.autocomplete_suggestions();
+                if !suggestions.is_empty() {
+                    match ks.key.as_str() {
+                        "down" => {
+                            self.ac_selected = (self.ac_selected + 1).min(suggestions.len() - 1);
+                            cx.notify();
+                            return;
+                        }
+                        "up" => {
+                            self.ac_selected = self.ac_selected.saturating_sub(1);
+                            cx.notify();
+                            return;
+                        }
+                        "enter" | "tab" => {
+                            let idx = self.ac_selected.min(suggestions.len() - 1);
+                            let (target, _) = &suggestions[idx];
+                            self.buffer.insert_wiki_link_completion(target);
+                            self.ac_selected = 0;
+                            self.mark_edited();
+                            cx.notify();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 match ks.key.as_str() {
                     "left" => {
                         if alt {
@@ -598,9 +695,11 @@ impl GrapheneApp {
                     _ => {
                         if let Some(ch) = ks.key_char.as_deref() {
                             self.buffer.insert_str(ch);
+                            self.ac_selected = 0;
                         }
                     }
                 }
+                self.mark_edited();
             }
         }
         cx.notify();
@@ -609,6 +708,12 @@ impl GrapheneApp {
     fn render_editor_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let is_editing = self.focus_area == FocusArea::Editor;
         let line_count = self.buffer.lines.len();
+        let suggestions = if is_editing {
+            self.autocomplete_suggestions()
+        } else {
+            Vec::new()
+        };
+        let ac_sel = self.ac_selected.min(suggestions.len().saturating_sub(1));
 
         div()
             .id("editor-scroll")
@@ -627,10 +732,52 @@ impl GrapheneApp {
                 this.focus_area = FocusArea::Editor;
                 cx.notify();
             }))
+            .when(!suggestions.is_empty(), |el| {
+                el.child(
+                    div()
+                        .mb_2()
+                        .p_1()
+                        .rounded_md()
+                        .bg(rgb(BG_ELEV))
+                        .border_1()
+                        .border_color(rgb(ACCENT))
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .px_2()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child("Link note (↑/↓ + Enter)"),
+                        )
+                        .children(suggestions.into_iter().enumerate().map(|(i, (target, title))| {
+                            let is_sel = i == ac_sel;
+                            let ins = target.clone();
+                            div()
+                                .id(("ac-item", i))
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(rgb(if is_sel { BG_ACTIVE } else { BG_ELEV }))
+                                .text_color(rgb(if is_sel { ACCENT } else { TEXT }))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(BG_HOVER)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.buffer.insert_wiki_link_completion(&ins);
+                                    this.ac_selected = 0;
+                                    this.mark_edited();
+                                    cx.notify();
+                                }))
+                                .child(SharedString::from(format!("[[{target}]] — {title}")))
+                        })),
+                )
+            })
             .children((0..line_count).map(|row_idx| {
                 let line = &self.buffer.lines[row_idx];
                 let is_active = is_editing && row_idx == self.buffer.cursor.row;
                 let is_selected = self.buffer.is_row_selected(row_idx);
+                let rtl = is_rtl_line(line);
                 let line_num = format!("{:>3}", row_idx + 1);
                 let color = line_tint(line);
 
@@ -640,6 +787,7 @@ impl GrapheneApp {
                         .flex_1()
                         .flex()
                         .flex_row()
+                        .when(rtl, |d| d.justify_end())
                         .child(SharedString::from(before.to_string()))
                         .child(div().w(px(2.)).h(px(16.)).bg(rgb(ACCENT)))
                         .child(SharedString::from(if after.is_empty() {
@@ -648,11 +796,14 @@ impl GrapheneApp {
                             after.to_string()
                         }))
                 } else {
-                    div().flex_1().child(SharedString::from(if line.is_empty() {
-                        " ".to_string()
-                    } else {
-                        line.clone()
-                    }))
+                    div()
+                        .flex_1()
+                        .when(rtl, |d| d.flex().justify_end())
+                        .child(SharedString::from(if line.is_empty() {
+                            " ".to_string()
+                        } else {
+                            line.clone()
+                        }))
                 };
 
                 div()
@@ -704,9 +855,11 @@ impl GrapheneApp {
             .gap_3()
             .children(blocks.into_iter().enumerate().map(|(idx, block)| match block {
                 PreviewBlock::Heading { level, text } => {
+                    let rtl = is_rtl_line(&text);
                     let el = div()
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(if level <= 2 { TEXT } else { ACCENT }))
+                        .when(rtl, |d| d.flex().justify_end())
                         .child(SharedString::from(text));
                     match level {
                         1 => el.text_2xl().mt_2(),
@@ -715,41 +868,16 @@ impl GrapheneApp {
                     }
                     .into_any_element()
                 }
-                PreviewBlock::Paragraph { text } => {
-                    let targets = extract_wiki_targets(&text);
+                PreviewBlock::Paragraph { spans } => {
+                    let plain = preview::spans_to_plain(&spans);
+                    let rtl = is_rtl_line(&plain);
                     div()
                         .flex()
-                        .flex_col()
+                        .flex_wrap()
+                        .items_center()
                         .gap_1()
-                        .child(
-                            div()
-                                .text_color(rgb(TEXT))
-                                .child(SharedString::from(text)),
-                        )
-                        .when(!targets.is_empty(), |el| {
-                            el.child(
-                                div().flex().flex_wrap().gap_1().children(
-                                    targets.into_iter().enumerate().map(|(ti, target)| {
-                                        let label = format!("↗ {target}");
-                                        div()
-                                            .id(("pv-link", idx * 100 + ti))
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .bg(rgb(BG_ACTIVE))
-                                            .text_xs()
-                                            .text_color(rgb(ACCENT))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(rgb(BG_HOVER)))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.open_wiki_link(&target);
-                                                cx.notify();
-                                            }))
-                                            .child(SharedString::from(label))
-                                    }),
-                                ),
-                            )
-                        })
+                        .when(rtl, |d| d.justify_end())
+                        .children(render_inline_spans(spans, idx * 1000, cx))
                         .into_any_element()
                 }
                 PreviewBlock::CodeBlock { text } => div()
@@ -763,18 +891,22 @@ impl GrapheneApp {
                     .text_color(rgb(TEXT))
                     .child(SharedString::from(text))
                     .into_any_element(),
-                PreviewBlock::BlockQuote { text } => div()
-                    .pl_3()
-                    .py_1()
-                    .border_l_2()
-                    .border_color(rgb(ACCENT))
-                    .text_color(rgb(QUOTE_COLOR))
-                    .child(SharedString::from(text))
-                    .into_any_element(),
+                PreviewBlock::BlockQuote { text } => {
+                    let rtl = is_rtl_line(&text);
+                    div()
+                        .pl_3()
+                        .py_1()
+                        .border_l_2()
+                        .border_color(rgb(ACCENT))
+                        .text_color(rgb(QUOTE_COLOR))
+                        .when(rtl, |d| d.flex().justify_end())
+                        .child(SharedString::from(text))
+                        .into_any_element()
+                }
                 PreviewBlock::ListItem {
                     ordered,
                     index,
-                    text,
+                    spans,
                 } => {
                     let bullet = if ordered {
                         format!("{index}.")
@@ -787,7 +919,15 @@ impl GrapheneApp {
                         .gap_2()
                         .pl_2()
                         .child(div().text_color(rgb(ACCENT)).child(SharedString::from(bullet)))
-                        .child(div().flex_1().text_color(rgb(TEXT)).child(SharedString::from(text)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1()
+                                .children(render_inline_spans(spans, idx * 1000, cx)),
+                        )
                         .into_any_element()
                 }
                 PreviewBlock::Rule => div()
@@ -798,6 +938,64 @@ impl GrapheneApp {
                     .into_any_element(),
             }))
     }
+}
+
+fn render_inline_spans(
+    spans: Vec<InlineSpan>,
+    base_id: usize,
+    cx: &mut Context<GrapheneApp>,
+) -> Vec<gpui::AnyElement> {
+    spans
+        .into_iter()
+        .enumerate()
+        .map(|(si, span)| match span {
+            InlineSpan::Plain(t) => div()
+                .text_color(rgb(TEXT))
+                .child(SharedString::from(t))
+                .into_any_element(),
+            InlineSpan::Bold(t) => div()
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(TEXT))
+                .child(SharedString::from(t))
+                .into_any_element(),
+            InlineSpan::Italic(t) => div()
+                .italic()
+                .text_color(rgb(TEXT))
+                .child(SharedString::from(t))
+                .into_any_element(),
+            InlineSpan::Strike(t) => div()
+                .line_through()
+                .text_color(rgb(MUTED))
+                .child(SharedString::from(t))
+                .into_any_element(),
+            InlineSpan::Code(t) => div()
+                .px_1()
+                .rounded_sm()
+                .bg(rgb(CODE_BG))
+                .font_family("Menlo")
+                .text_xs()
+                .text_color(rgb(TAG_COLOR))
+                .child(SharedString::from(t))
+                .into_any_element(),
+            InlineSpan::WikiLink { target, label } => {
+                let open_target = target.clone();
+                div()
+                    .id(("pv-wl", base_id + si))
+                    .px_1p5()
+                    .rounded_sm()
+                    .bg(rgb(BG_ACTIVE))
+                    .text_color(rgb(ACCENT))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_wiki_link(&open_target);
+                        cx.notify();
+                    }))
+                    .child(SharedString::from(label))
+                    .into_any_element()
+            }
+        })
+        .collect()
 }
 
 fn line_tint(line: &str) -> u32 {
