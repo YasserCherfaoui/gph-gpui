@@ -584,6 +584,46 @@ impl EditorBuffer {
         };
     }
 
+    pub fn select_word_at(&mut self, row: usize, col: usize) {
+        let clamped_row = row.min(self.lines.len().saturating_sub(1));
+        let chars: Vec<char> = self.lines[clamped_row].chars().collect();
+        if chars.is_empty() {
+            self.set_cursor(clamped_row, 0, false);
+            return;
+        }
+        let idx = col.min(chars.len().saturating_sub(1));
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let target_word = is_word(chars[idx]);
+        let mut start = idx;
+        while start > 0 && is_word(chars[start - 1]) == target_word {
+            start -= 1;
+        }
+        let mut end = idx + 1;
+        while end < chars.len() && is_word(chars[end]) == target_word {
+            end += 1;
+        }
+        self.anchor = Some(Cursor {
+            row: clamped_row,
+            col: start,
+        });
+        self.cursor = Cursor {
+            row: clamped_row,
+            col: end,
+        };
+    }
+
+    pub fn select_line(&mut self, row: usize) {
+        let clamped_row = row.min(self.lines.len().saturating_sub(1));
+        self.anchor = Some(Cursor {
+            row: clamped_row,
+            col: 0,
+        });
+        self.cursor = Cursor {
+            row: clamped_row,
+            col: self.line_len(clamped_row),
+        };
+    }
+
     /// Split `row` into `(before, selected, after)` slices for exact selection rendering.
     pub fn split_row_selection(&self, row: usize) -> (&str, &str, &str) {
         let line = self.lines[row].as_str();

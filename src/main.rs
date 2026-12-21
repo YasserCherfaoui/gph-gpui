@@ -246,6 +246,7 @@ struct GrapheneApp {
     show_right: bool,
     font_size: f32,
     confirm_delete: bool,
+    is_selecting_text: bool,
     ac_selected: usize,
     last_edit_at: Option<Instant>,
     view_mode: ViewMode,
@@ -318,6 +319,7 @@ impl GrapheneApp {
             show_right: true,
             font_size,
             confirm_delete: false,
+            is_selecting_text: false,
             ac_selected: 0,
             last_edit_at: None,
             view_mode: ViewMode::Split,
@@ -1125,6 +1127,15 @@ impl GrapheneApp {
         cx.notify();
     }
 
+    fn editor_col_from_x(&self, x: f32) -> usize {
+        // Estimate column from Menlo monospace advance width (~0.60 * font_size)
+        let sidebar_w = if self.show_left { 250.0 } else { 0.0 };
+        let text_left = 40.0 + sidebar_w + 16.0 + 8.0 + 28.0 + 12.0;
+        let rel_x = (x - text_left).max(0.0);
+        let char_w = (self.font_size * 0.60).max(6.0);
+        (rel_x / char_w).round() as usize
+    }
+
     fn render_editor_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = Palette::from_config(&self.theme_config);
         let is_editing = self.focus_area == FocusArea::Editor;
@@ -1140,6 +1151,7 @@ impl GrapheneApp {
             .id("editor-scroll")
             .flex_1()
             .h_full()
+            .min_h_0()
             .min_w_0()
             .overflow_y_scroll()
             .bg(rgb(pal.bg))
@@ -1149,10 +1161,18 @@ impl GrapheneApp {
             .flex_col()
             .gap_0p5()
             .cursor_text()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.focus_area = FocusArea::Editor;
-                cx.notify();
-            }))
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.is_selecting_text = false;
+                }),
+            )
+            .on_mouse_up_out(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.is_selecting_text = false;
+                }),
+            )
             .when(!suggestions.is_empty(), |el| {
                 el.child(
                     div()
@@ -1274,16 +1294,27 @@ impl GrapheneApp {
                         gpui::MouseButton::Left,
                         cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                             this.focus_area = FocusArea::Editor;
-                            // Estimate column from Menlo monospace advance width (~0.60 * font_size)
-                            let sidebar_w = if this.show_left { 250.0 } else { 0.0 };
-                            let text_left = 40.0 + sidebar_w + 16.0 + 8.0 + 28.0 + 12.0;
-                            let rel_x = (f32::from(ev.position.x) - text_left).max(0.0);
-                            let char_w = (this.font_size * 0.60).max(6.0);
-                            let col = (rel_x / char_w).round() as usize;
-                            this.buffer.set_cursor(row_idx, col, ev.modifiers.shift);
+                            this.is_selecting_text = true;
+                            let col = this.editor_col_from_x(f32::from(ev.position.x));
+                            if ev.click_count >= 3 {
+                                this.buffer.select_line(row_idx);
+                            } else if ev.click_count == 2 {
+                                this.buffer.select_word_at(row_idx, col);
+                            } else {
+                                this.buffer.set_cursor(row_idx, col, ev.modifiers.shift);
+                            }
                             cx.notify();
                         }),
                     )
+                    .on_mouse_move(cx.listener(move |this, ev: &gpui::MouseMoveEvent, _, cx| {
+                        if this.is_selecting_text
+                            && ev.pressed_button == Some(gpui::MouseButton::Left)
+                        {
+                            let col = this.editor_col_from_x(f32::from(ev.position.x));
+                            this.buffer.set_cursor(row_idx, col, true);
+                            cx.notify();
+                        }
+                    }))
                     .child(
                         div()
                             .w(px(28.))
@@ -1304,6 +1335,7 @@ impl GrapheneApp {
             .id("preview-scroll")
             .flex_1()
             .h_full()
+            .min_h_0()
             .min_w_0()
             .overflow_y_scroll()
             .bg(rgb(pal.bg))
@@ -2628,6 +2660,8 @@ impl GrapheneApp {
                         div()
                             .id("mermaid-modal-scroll")
                             .flex_1()
+                            .min_h_0()
+                            .min_w_0()
                             .w_full()
                             .overflow_scroll()
                             .bg(rgb(if self.dark_mode { CODE_BG } else { 0xf4f6fa }))
