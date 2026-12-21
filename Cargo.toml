@@ -8,7 +8,7 @@ license = "MIT"
 [dependencies]
 anyhow = "1"
 gpui = "0.3.0"
-gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders", "font-kit"] }
 gph-core = { path = "../gph/crates/gph-core" }
 
 [profile.release]
