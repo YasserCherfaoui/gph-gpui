@@ -35,13 +35,17 @@ const WARN: u32 = 0xf59e0b;
 
 #[derive(Debug, Clone, Copy)]
 struct Palette {
+    ribbon_bg: u32,
     bg: u32,
     bg_elev: u32,
+    bg_hover: u32,
     bg_active: u32,
     border: u32,
     text: u32,
     muted: u32,
     accent: u32,
+    accent_bright: u32,
+    tag: u32,
 }
 
 impl Palette {
@@ -52,37 +56,118 @@ impl Palette {
         };
         let p = cfg.active_palette();
         Self {
+            ribbon_bg: parse_hex_color(&p.ribbon_bg).unwrap_or(fallback.ribbon_bg),
             bg: parse_hex_color(&p.bg).unwrap_or(fallback.bg),
             bg_elev: parse_hex_color(&p.bg_elev).unwrap_or(fallback.bg_elev),
+            bg_hover: parse_hex_color(&p.bg_hover).unwrap_or(fallback.bg_hover),
             bg_active: parse_hex_color(&p.bg_active).unwrap_or(fallback.bg_active),
             border: parse_hex_color(&p.border).unwrap_or(fallback.border),
             text: parse_hex_color(&p.text).unwrap_or(fallback.text),
             muted: parse_hex_color(&p.muted).unwrap_or(fallback.muted),
             accent: parse_hex_color(&p.accent).unwrap_or(fallback.accent),
+            accent_bright: parse_hex_color(&p.accent_bright).unwrap_or(fallback.accent_bright),
+            tag: parse_hex_color(&p.tag).unwrap_or(fallback.tag),
         }
     }
 
     fn dark() -> Self {
         Self {
+            ribbon_bg: 0x141417,
             bg: BG,
             bg_elev: BG_ELEV,
+            bg_hover: BG_HOVER,
             bg_active: BG_ACTIVE,
             border: BORDER,
             text: TEXT,
             muted: MUTED,
             accent: ACCENT,
+            accent_bright: TAG_COLOR,
+            tag: TAG_COLOR,
         }
     }
 
     fn light() -> Self {
         Self {
+            ribbon_bg: 0xececf1,
             bg: 0xffffff,
             bg_elev: 0xf5f5f7,
+            bg_hover: 0xe7e7ee,
             bg_active: 0xede9fe,
             border: 0xdcdce4,
             text: 0x1c1c24,
             muted: 0x626273,
             accent: 0x6d28d9,
+            accent_bright: 0x7c3aed,
+            tag: 0x6d28d9,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColorToken {
+    Accent,
+    AccentBright,
+    Bg,
+    BgElev,
+    RibbonBg,
+    Border,
+    Text,
+    Muted,
+    Tag,
+}
+
+impl ColorToken {
+    const ALL: [ColorToken; 9] = [
+        ColorToken::Accent,
+        ColorToken::AccentBright,
+        ColorToken::Bg,
+        ColorToken::BgElev,
+        ColorToken::RibbonBg,
+        ColorToken::Border,
+        ColorToken::Text,
+        ColorToken::Muted,
+        ColorToken::Tag,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            ColorToken::Accent => "Accent",
+            ColorToken::AccentBright => "Accent Bright",
+            ColorToken::Bg => "Canvas",
+            ColorToken::BgElev => "Sidebar",
+            ColorToken::RibbonBg => "Ribbon / Bar",
+            ColorToken::Border => "Border",
+            ColorToken::Text => "Text",
+            ColorToken::Muted => "Muted",
+            ColorToken::Tag => "Tags",
+        }
+    }
+
+    fn get(self, p: &gph_core::ThemePalette) -> &str {
+        match self {
+            ColorToken::Accent => &p.accent,
+            ColorToken::AccentBright => &p.accent_bright,
+            ColorToken::Bg => &p.bg,
+            ColorToken::BgElev => &p.bg_elev,
+            ColorToken::RibbonBg => &p.ribbon_bg,
+            ColorToken::Border => &p.border,
+            ColorToken::Text => &p.text,
+            ColorToken::Muted => &p.muted,
+            ColorToken::Tag => &p.tag,
+        }
+    }
+
+    fn get_mut(self, p: &mut gph_core::ThemePalette) -> &mut String {
+        match self {
+            ColorToken::Accent => &mut p.accent,
+            ColorToken::AccentBright => &mut p.accent_bright,
+            ColorToken::Bg => &mut p.bg,
+            ColorToken::BgElev => &mut p.bg_elev,
+            ColorToken::RibbonBg => &mut p.ribbon_bg,
+            ColorToken::Border => &mut p.border,
+            ColorToken::Text => &mut p.text,
+            ColorToken::Muted => &mut p.muted,
+            ColorToken::Tag => &mut p.tag,
         }
     }
 }
@@ -94,6 +179,7 @@ enum FocusArea {
     NewNote,
     RenameNote,
     QuickSwitcher,
+    SettingsColor(ColorToken),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +216,7 @@ struct GrapheneApp {
     sort_mode: SortMode,
     theme_config: ThemeConfig,
     show_settings: bool,
+    settings_color_input: String,
     dark_mode: bool,
     show_left: bool,
     show_right: bool,
@@ -199,6 +286,7 @@ impl GrapheneApp {
             sort_mode: SortMode::Alpha,
             theme_config,
             show_settings: false,
+            settings_color_input: String::new(),
             dark_mode,
             show_left: true,
             show_right: true,
@@ -818,6 +906,33 @@ impl GrapheneApp {
                     }
                 }
             },
+            FocusArea::SettingsColor(token) => match ks.key.as_str() {
+                "escape" | "enter" => {
+                    self.focus_area = FocusArea::Editor;
+                }
+                "backspace" => {
+                    self.settings_color_input.pop();
+                    let val = self.settings_color_input.clone();
+                    let pal_mut = match self.theme_config.mode {
+                        ThemeMode::Dark => &mut self.theme_config.dark,
+                        ThemeMode::Light => &mut self.theme_config.light,
+                    };
+                    *token.get_mut(pal_mut) = val;
+                }
+                _ => {
+                    if let Some(ch) = ks.key_char.as_deref() {
+                        if self.settings_color_input.len() < 7 {
+                            self.settings_color_input.push_str(ch);
+                            let val = self.settings_color_input.clone();
+                            let pal_mut = match self.theme_config.mode {
+                                ThemeMode::Dark => &mut self.theme_config.dark,
+                                ThemeMode::Light => &mut self.theme_config.light,
+                            };
+                            *token.get_mut(pal_mut) = val;
+                        }
+                    }
+                }
+            },
             FocusArea::QuickSwitcher => {
                 let hits = self.switcher_results();
                 match ks.key.as_str() {
@@ -924,6 +1039,7 @@ impl GrapheneApp {
     }
 
     fn render_editor_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = Palette::from_config(&self.theme_config);
         let is_editing = self.focus_area == FocusArea::Editor;
         let line_count = self.buffer.lines.len();
         let suggestions = if is_editing {
@@ -939,7 +1055,7 @@ impl GrapheneApp {
             .h_full()
             .min_w_0()
             .overflow_y_scroll()
-            .bg(rgb(BG))
+            .bg(rgb(pal.bg))
             .p_4()
             .font_family("Menlo")
             .flex()
@@ -956,9 +1072,9 @@ impl GrapheneApp {
                         .mb_2()
                         .p_1()
                         .rounded_md()
-                        .bg(rgb(BG_ELEV))
+                        .bg(rgb(pal.bg_elev))
                         .border_1()
-                        .border_color(rgb(ACCENT))
+                        .border_color(rgb(pal.accent))
                         .flex()
                         .flex_col()
                         .gap_0p5()
@@ -966,7 +1082,7 @@ impl GrapheneApp {
                             div()
                                 .px_2()
                                 .text_xs()
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(pal.muted))
                                 .child("Link note (↑/↓ + Enter)"),
                         )
                         .children(suggestions.into_iter().enumerate().map(|(i, (target, title))| {
@@ -977,10 +1093,10 @@ impl GrapheneApp {
                                 .px_2()
                                 .py_0p5()
                                 .rounded_sm()
-                                .bg(rgb(if is_sel { BG_ACTIVE } else { BG_ELEV }))
-                                .text_color(rgb(if is_sel { ACCENT } else { TEXT }))
+                                .bg(rgb(if is_sel { pal.bg_active } else { pal.bg_elev }))
+                                .text_color(rgb(if is_sel { pal.accent } else { pal.text }))
                                 .cursor_pointer()
-                                .hover(|s| s.bg(rgb(BG_HOVER)))
+                                .hover(|s| s.bg(rgb(pal.bg_hover)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.buffer.insert_wiki_link_completion(&ins);
                                     this.ac_selected = 0;
@@ -998,7 +1114,13 @@ impl GrapheneApp {
                 let has_sel = !sel_mid.is_empty();
                 let rtl = is_rtl_line(line);
                 let line_num = format!("{:>3}", row_idx + 1);
-                let color = line_tint(line);
+                let color = if line.trim_start().starts_with('#') {
+                    pal.accent
+                } else if line.trim_start().starts_with('>') {
+                    pal.muted
+                } else {
+                    pal.text
+                };
 
                 let content_el = if has_sel {
                     div()
@@ -1057,9 +1179,9 @@ impl GrapheneApp {
                     .py_0p5()
                     .rounded_sm()
                     .bg(if is_active {
-                        rgb(0x181d29)
+                        rgb(pal.bg_elev)
                     } else {
-                        rgb(BG)
+                        rgb(pal.bg)
                     })
                     .on_mouse_down(
                         gpui::MouseButton::Left,
@@ -1087,6 +1209,7 @@ impl GrapheneApp {
     }
 
     fn render_preview_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = Palette::from_config(&self.theme_config);
         let markdown = self.buffer.to_markdown();
         let blocks = parse_preview_blocks(&markdown);
 
@@ -1096,7 +1219,7 @@ impl GrapheneApp {
             .h_full()
             .min_w_0()
             .overflow_y_scroll()
-            .bg(rgb(BG))
+            .bg(rgb(pal.bg))
             .p_6()
             .flex()
             .flex_col()
@@ -1106,7 +1229,7 @@ impl GrapheneApp {
                     let rtl = is_rtl_line(&text);
                     let el = div()
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(if level <= 2 { TEXT } else { ACCENT }))
+                        .text_color(rgb(if level <= 2 { pal.text } else { pal.accent }))
                         .when(rtl, |d| d.flex().justify_end())
                         .child(SharedString::from(text));
                     match level {
@@ -1778,69 +1901,6 @@ impl Render for GrapheneApp {
                                 })),
                         )
                     })
-                    .when(self.show_settings, |el| {
-                        let preset_buttons = ["obsidian", "paper", "nord", "catppuccin"]
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, p)| {
-                                let name = p;
-                                action_btn(
-                                    match i {
-                                        0 => "th-obs",
-                                        1 => "th-pap",
-                                        2 => "th-nrd",
-                                        _ => "th-cat",
-                                    },
-                                    name,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.apply_theme_preset(name);
-                                    cx.notify();
-                                }))
-                            });
-                        el.child(
-                            div()
-                                .p_2()
-                                .rounded_md()
-                                .bg(rgb(pal.bg))
-                                .border_1()
-                                .border_color(rgb(pal.accent))
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child("Theme (.gph/theme.toml)"),
-                                )
-                                .child(div().flex().flex_wrap().gap_1().children(preset_buttons))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(action_btn("th-save", "Save Theme").on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.save_current_theme();
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(action_btn("th-dec", "A-").on_click(cx.listener(
-                                            |this, _, _, cx| {
-                                                this.font_size = (this.font_size - 1.0).max(11.0);
-                                                cx.notify();
-                                            },
-                                        )))
-                                        .child(action_btn("th-inc", "A+").on_click(cx.listener(
-                                            |this, _, _, cx| {
-                                                this.font_size = (this.font_size + 1.0).min(24.0);
-                                                cx.notify();
-                                            },
-                                        ))),
-                                ),
-                        )
-                    })
                     .child(
                         div()
                             .id("sidebar-scroll")
@@ -2237,6 +2297,433 @@ impl Render for GrapheneApp {
                             })),
                     ),
             ))
+            )
+            .when(self.show_settings, |el| {
+                el.child(self.render_settings_modal(pal, cx))
+            })
+    }
+}
+
+impl GrapheneApp {
+    fn render_settings_modal(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_pal = self.theme_config.active_palette();
+        let presets = ["obsidian", "paper", "nord", "catppuccin"];
+        let mode_label = match self.theme_config.mode {
+            ThemeMode::Dark => "dark",
+            ThemeMode::Light => "light",
+        };
+        let line_height = self.theme_config.typography.line_height;
+
+        div()
+            .id("settings-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x000000aa))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show_settings = false;
+                this.focus_area = FocusArea::Editor;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("settings-modal-card")
+                    .w(px(620.))
+                    .max_h(px(620.))
+                    .rounded_xl()
+                    .bg(rgb(pal.bg_elev))
+                    .border_1()
+                    .border_color(rgb(pal.border))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_click(|_, _, _| {})
+                    // Header
+                    .child(
+                        div()
+                            .px_5()
+                            .py_3()
+                            .border_b_1()
+                            .border_color(rgb(pal.border))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(pal.text))
+                                            .child("Appearance & Theme Settings"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(pal.muted))
+                                            .child("Stored at .gph/theme.toml (also supports .gph/theme.json)"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-close")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .text_color(rgb(pal.muted))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(pal.bg_hover)).text_color(rgb(pal.text)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_settings = false;
+                                        this.focus_area = FocusArea::Editor;
+                                        cx.notify();
+                                    }))
+                                    .child("✕"),
+                            ),
+                    )
+                    // Body
+                    .child(
+                        div()
+                            .id("settings-scroll")
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .p_5()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            // Presets
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(pal.muted))
+                                            .child("PRESETS"),
+                                    )
+                                    .child(
+                                        div().flex().flex_wrap().gap_2().children(
+                                            presets.into_iter().enumerate().map(|(i, p)| {
+                                                let active = self
+                                                    .theme_config
+                                                    .name
+                                                    .to_lowercase()
+                                                    .contains(p);
+                                                let name = p;
+                                                div()
+                                                    .id(("st-preset", i))
+                                                    .px_3()
+                                                    .py_1()
+                                                    .rounded_full()
+                                                    .text_xs()
+                                                    .bg(rgb(if active {
+                                                        pal.bg_active
+                                                    } else {
+                                                        pal.bg
+                                                    }))
+                                                    .border_1()
+                                                    .border_color(rgb(if active {
+                                                        pal.accent
+                                                    } else {
+                                                        pal.border
+                                                    }))
+                                                    .text_color(rgb(if active {
+                                                        pal.accent_bright
+                                                    } else {
+                                                        pal.text
+                                                    }))
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.border_color(rgb(pal.accent)))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.apply_theme_preset(name);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(name)
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            // Mode
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(pal.muted))
+                                            .child("MODE"),
+                                    )
+                                    .child(
+                                        div().flex().gap_2().children(
+                                            [("dark", ThemeMode::Dark), ("light", ThemeMode::Light)]
+                                                .into_iter()
+                                                .enumerate()
+                                                .map(|(i, (lbl, m))| {
+                                                    let active = self.theme_config.mode == m;
+                                                    div()
+                                                        .id(("st-mode", i))
+                                                        .px_3()
+                                                        .py_1()
+                                                        .rounded_md()
+                                                        .text_xs()
+                                                        .bg(rgb(if active {
+                                                            pal.bg_active
+                                                        } else {
+                                                            pal.bg
+                                                        }))
+                                                        .border_1()
+                                                        .border_color(rgb(if active {
+                                                            pal.accent
+                                                        } else {
+                                                            pal.border
+                                                        }))
+                                                        .text_color(rgb(if active {
+                                                            pal.accent_bright
+                                                        } else {
+                                                            pal.text
+                                                        }))
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.theme_config.mode = m;
+                                                            this.dark_mode = m == ThemeMode::Dark;
+                                                            cx.notify();
+                                                        }))
+                                                        .child(lbl)
+                                                }),
+                                        ),
+                                    ),
+                            )
+                            // Color tokens (3x3 grid matching gph-gui)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(pal.muted))
+                                            .child(SharedString::from(format!(
+                                                "COLORS ({mode_label}) — click any hex field to edit live"
+                                            ))),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .children(ColorToken::ALL.into_iter().enumerate().map(
+                                                |(i, token)| {
+                                                    let focused = self.focus_area
+                                                        == FocusArea::SettingsColor(token);
+                                                    let hex_str = token.get(active_pal).to_string();
+                                                    let swatch = parse_hex_color(&hex_str)
+                                                        .unwrap_or(pal.border);
+                                                    let click_val = hex_str.clone();
+                                                    div()
+                                                        .id(("st-col", i))
+                                                        .w(px(180.))
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(rgb(pal.muted))
+                                                                .child(token.label()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id(("st-col-input", i))
+                                                                .flex()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap_2()
+                                                                .px_2()
+                                                                .py_1()
+                                                                .rounded_md()
+                                                                .bg(rgb(pal.bg))
+                                                                .border_1()
+                                                                .border_color(rgb(if focused {
+                                                                    pal.accent
+                                                                } else {
+                                                                    pal.border
+                                                                }))
+                                                                .cursor_text()
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.focus_area =
+                                                                            FocusArea::SettingsColor(token);
+                                                                        this.settings_color_input =
+                                                                            click_val.clone();
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .child(
+                                                                    div()
+                                                                        .w(px(18.))
+                                                                        .h(px(18.))
+                                                                        .rounded_sm()
+                                                                        .bg(rgb(swatch))
+                                                                        .border_1()
+                                                                        .border_color(rgb(pal.border)),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .font_family("Menlo")
+                                                                        .text_xs()
+                                                                        .text_color(rgb(pal.text))
+                                                                        .child(SharedString::from(
+                                                                            hex_str,
+                                                                        )),
+                                                                ),
+                                                        )
+                                                },
+                                            )),
+                                    ),
+                            )
+                            // Typography
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(pal.muted))
+                                            .child("TYPOGRAPHY"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap_4()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(rgb(pal.muted))
+                                                            .child(SharedString::from(format!(
+                                                                "Font: {:.0}px",
+                                                                self.font_size
+                                                            ))),
+                                                    )
+                                                    .child(action_btn("st-fdec", "-").on_click(
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.font_size =
+                                                                (this.font_size - 1.0).max(11.0);
+                                                            this.theme_config.typography.font_size =
+                                                                this.font_size;
+                                                            cx.notify();
+                                                        }),
+                                                    ))
+                                                    .child(action_btn("st-finc", "+").on_click(
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.font_size =
+                                                                (this.font_size + 1.0).min(24.0);
+                                                            this.theme_config.typography.font_size =
+                                                                this.font_size;
+                                                            cx.notify();
+                                                        }),
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(rgb(pal.muted))
+                                                            .child(SharedString::from(format!(
+                                                                "Line height: {line_height:.2}"
+                                                            ))),
+                                                    )
+                                                    .child(action_btn("st-ldec", "-").on_click(
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.theme_config
+                                                                .typography
+                                                                .line_height =
+                                                                (this.theme_config
+                                                                    .typography
+                                                                    .line_height
+                                                                    - 0.05)
+                                                                    .max(1.2);
+                                                            cx.notify();
+                                                        }),
+                                                    ))
+                                                    .child(action_btn("st-linc", "+").on_click(
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.theme_config
+                                                                .typography
+                                                                .line_height =
+                                                                (this.theme_config
+                                                                    .typography
+                                                                    .line_height
+                                                                    + 0.05)
+                                                                    .min(2.2);
+                                                            cx.notify();
+                                                        }),
+                                                    )),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    // Footer
+                    .child(
+                        div()
+                            .px_5()
+                            .py_3()
+                            .bg(rgb(pal.ribbon_bg))
+                            .border_t_1()
+                            .border_color(rgb(pal.border))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(action_btn("st-reset", "Reset Default").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.apply_theme_preset("obsidian");
+                                    cx.notify();
+                                },
+                            )))
+                            .child(
+                                div()
+                                    .id("st-save")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(pal.accent))
+                                    .text_color(rgb(0xffffff))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_current_theme();
+                                        this.show_settings = false;
+                                        this.focus_area = FocusArea::Editor;
+                                        cx.notify();
+                                    }))
+                                    .child("Save to .gph/theme.toml"),
+                            ),
+                    ),
             )
     }
 }
