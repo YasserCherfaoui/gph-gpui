@@ -198,10 +198,16 @@ enum ViewMode {
 
 struct MermaidModalState {
     title: String,
+    source: String,
     svg_bytes: Vec<u8>,
     base_width: f32,
     base_height: f32,
     zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
+    is_panning: bool,
+    last_pan_pos: Option<(f32, f32)>,
+    show_source: bool,
 }
 
 fn parse_svg_dims(svg: &str) -> (f32, f32) {
@@ -912,6 +918,8 @@ impl GrapheneApp {
                 }
                 "0" => {
                     modal.zoom = 1.0;
+                    modal.pan_x = 0.0;
+                    modal.pan_y = 0.0;
                     cx.notify();
                     return;
                 }
@@ -1480,8 +1488,10 @@ impl GrapheneApp {
                             let modal_title = format!("mermaid · {kind}");
                             let title_for_btn = modal_title.clone();
                             let bytes_for_btn = svg_bytes.clone();
+                            let src_for_btn = source.clone();
                             let title_for_img = modal_title.clone();
                             let bytes_for_img = svg_bytes;
+                            let src_for_img = source;
                             div()
                                 .p_3()
                                 .rounded_md()
@@ -1523,10 +1533,16 @@ impl GrapheneApp {
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.mermaid_modal = Some(MermaidModalState {
                                                         title: title_for_btn.clone(),
+                                                        source: src_for_btn.clone(),
                                                         svg_bytes: bytes_for_btn.clone(),
                                                         base_width,
                                                         base_height,
                                                         zoom: 1.0,
+                                                        pan_x: 0.0,
+                                                        pan_y: 0.0,
+                                                        is_panning: false,
+                                                        last_pan_pos: None,
+                                                        show_source: false,
                                                     });
                                                     cx.notify();
                                                 }))
@@ -1542,10 +1558,16 @@ impl GrapheneApp {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.mermaid_modal = Some(MermaidModalState {
                                                 title: title_for_img.clone(),
+                                                source: src_for_img.clone(),
                                                 svg_bytes: bytes_for_img.clone(),
                                                 base_width,
                                                 base_height,
                                                 zoom: 1.0,
+                                                pan_x: 0.0,
+                                                pan_y: 0.0,
+                                                is_panning: false,
+                                                last_pan_pos: None,
+                                                show_source: false,
                                             });
                                             cx.notify();
                                         }))
@@ -2506,6 +2528,11 @@ impl GrapheneApp {
         let zoom_pct = (modal.zoom * 100.0).round() as u32;
         let scaled_w = (modal.base_width * modal.zoom).max(40.0);
         let scaled_h = (modal.base_height * modal.zoom).max(40.0);
+        let pan_x = modal.pan_x;
+        let pan_y = modal.pan_y;
+        let show_source = modal.show_source;
+        let source_text = modal.source.clone();
+        let source_for_copy = modal.source.clone();
         let image = Arc::new(Image::from_bytes(
             ImageFormat::Svg,
             modal.svg_bytes.clone(),
@@ -2588,6 +2615,16 @@ impl GrapheneApp {
                                     .flex_row()
                                     .items_center()
                                     .gap_1p5()
+                                    .child(btn_base(
+                                        "mermaid-toggle-source",
+                                        if show_source { "Diagram" } else { "Source" },
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(m) = this.mermaid_modal.as_mut() {
+                                            m.show_source = !m.show_source;
+                                            cx.notify();
+                                        }
+                                    })))
                                     .child(btn_base("mermaid-zoom-out", "−").on_click(cx.listener(
                                         |this, _, _, cx| {
                                             if let Some(m) = this.mermaid_modal.as_mut() {
@@ -2612,6 +2649,8 @@ impl GrapheneApp {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 if let Some(m) = this.mermaid_modal.as_mut() {
                                                     m.zoom = 1.0;
+                                                    m.pan_x = 0.0;
+                                                    m.pan_y = 0.0;
                                                     cx.notify();
                                                 }
                                             }))
@@ -2625,6 +2664,16 @@ impl GrapheneApp {
                                             }
                                         },
                                     )))
+                                    .child(btn_base("mermaid-copy-src", "Copy Code").on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                source_for_copy.clone(),
+                                            ));
+                                            this.status = "Copied Mermaid source to clipboard"
+                                                .to_string();
+                                            cx.notify();
+                                        }),
+                                    ))
                                     .child(btn_base("mermaid-copy-svg", "Copy SVG").on_click(
                                         cx.listener(move |this, _, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
@@ -2655,32 +2704,132 @@ impl GrapheneApp {
                                     ),
                             ),
                     )
-                    // Scrollable zoomed viewport
-                    .child(
+                    // Interactive pan/zoom viewport (or selectable Source view)
+                    .child(if show_source {
+                        div()
+                            .id("mermaid-source-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .bg(rgb(if self.dark_mode { CODE_BG } else { 0xf4f6fa }))
+                            .p_6()
+                            .font_family("Menlo")
+                            .text_sm()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .children(source_text.lines().enumerate().map(|(i, line)| {
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_4()
+                                    .child(
+                                        div()
+                                            .w(px(28.))
+                                            .text_xs()
+                                            .text_color(rgb(pal.muted))
+                                            .child(SharedString::from(format!("{:>3}", i + 1))),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(pal.text))
+                                            .child(SharedString::from(if line.is_empty() {
+                                                " ".to_string()
+                                            } else {
+                                                line.to_string()
+                                            })),
+                                    )
+                            }))
+                            .into_any_element()
+                    } else {
                         div()
                             .id("mermaid-modal-scroll")
                             .flex_1()
                             .min_h_0()
                             .min_w_0()
                             .w_full()
-                            .overflow_scroll()
+                            .overflow_hidden()
                             .bg(rgb(if self.dark_mode { CODE_BG } else { 0xf4f6fa }))
-                            .p_6()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_grab()
+                            .on_scroll_wheel(cx.listener(
+                                |this, ev: &gpui::ScrollWheelEvent, _, cx| {
+                                    if let Some(m) = this.mermaid_modal.as_mut() {
+                                        let delta = ev.delta.pixel_delta(px(24.0));
+                                        let dy = f32::from(delta.y);
+                                        let dx = f32::from(delta.x);
+                                        if ev.modifiers.platform || ev.modifiers.control {
+                                            let step = if dy > 0.0 { 0.15 } else { -0.15 };
+                                            m.zoom = (m.zoom + step).clamp(0.25, 4.0);
+                                        } else {
+                                            m.pan_x += dx;
+                                            m.pan_y += dy;
+                                        }
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|this, ev: &gpui::MouseDownEvent, _, _| {
+                                    if let Some(m) = this.mermaid_modal.as_mut() {
+                                        m.is_panning = true;
+                                        m.last_pan_pos =
+                                            Some((f32::from(ev.position.x), f32::from(ev.position.y)));
+                                    }
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(
+                                |this, ev: &gpui::MouseMoveEvent, _, cx| {
+                                    if let Some(m) = this.mermaid_modal.as_mut() {
+                                        if m.is_panning
+                                            && ev.pressed_button == Some(gpui::MouseButton::Left)
+                                        {
+                                            let x = f32::from(ev.position.x);
+                                            let y = f32::from(ev.position.y);
+                                            if let Some((lx, ly)) = m.last_pan_pos {
+                                                m.pan_x += x - lx;
+                                                m.pan_y += y - ly;
+                                            }
+                                            m.last_pan_pos = Some((x, y));
+                                            cx.notify();
+                                        }
+                                    }
+                                },
+                            ))
+                            .on_mouse_up(
+                                gpui::MouseButton::Left,
+                                cx.listener(|this, _, _, _| {
+                                    if let Some(m) = this.mermaid_modal.as_mut() {
+                                        m.is_panning = false;
+                                        m.last_pan_pos = None;
+                                    }
+                                }),
+                            )
+                            .on_mouse_up_out(
+                                gpui::MouseButton::Left,
+                                cx.listener(|this, _, _, _| {
+                                    if let Some(m) = this.mermaid_modal.as_mut() {
+                                        m.is_panning = false;
+                                        m.last_pan_pos = None;
+                                    }
+                                }),
+                            )
                             .child(
-                                div()
-                                    .min_w_full()
-                                    .min_h_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        img(image)
-                                            .w(px(scaled_w))
-                                            .h(px(scaled_h))
-                                            .flex_shrink_0(),
-                                    ),
-                            ),
-                    )
+                                img(image)
+                                    .relative()
+                                    .left(px(pan_x))
+                                    .top(px(pan_y))
+                                    .w(px(scaled_w))
+                                    .h(px(scaled_h))
+                                    .flex_shrink_0(),
+                            )
+                            .into_any_element()
+                    })
                     // Footer hint
                     .child(
                         div()
@@ -2690,7 +2839,7 @@ impl GrapheneApp {
                             .border_color(rgb(pal.border))
                             .text_xs()
                             .text_color(rgb(pal.muted))
-                            .child("Esc: close  |  + / - : zoom (25%–400%)  |  0: reset  |  scroll to pan"),
+                            .child("Drag or scroll to pan  |  Cmd/Ctrl+Scroll or + / - : zoom  |  0: reset  |  Source: view/copy code  |  Esc: close"),
                     ),
             )
     }
