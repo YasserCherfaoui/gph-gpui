@@ -186,6 +186,7 @@ enum FocusArea {
     NewNote,
     RenameNote,
     QuickSwitcher,
+    CommandPalette,
     SettingsColor(ColorToken),
     SettingsPresetName,
 }
@@ -240,6 +241,11 @@ struct GrapheneApp {
     bookmarks: Bookmarks,
     collapsed_folders: HashSet<String>,
     active_path: Option<String>,
+    open_tabs: Vec<String>,
+    history_back: Vec<String>,
+    history_forward: Vec<String>,
+    palette_query: String,
+    palette_selected: usize,
     buffer: EditorBuffer,
     links: Option<NoteLinks>,
     mentions: Vec<MentionHit>,
@@ -325,6 +331,11 @@ impl GrapheneApp {
             bookmarks,
             collapsed_folders: HashSet::new(),
             active_path: None,
+            open_tabs: Vec::new(),
+            history_back: Vec::new(),
+            history_forward: Vec::new(),
+            palette_query: String::new(),
+            palette_selected: 0,
             buffer: EditorBuffer::default(),
             links: None,
             mentions: Vec::new(),
@@ -538,13 +549,19 @@ impl GrapheneApp {
         self.search_query.clear();
         self.search_hits.clear();
         self.active_path = None;
+        self.open_tabs.clear();
+        self.history_back.clear();
+        self.history_forward.clear();
         self.confirm_delete = false;
         self.links = None;
         self.mentions.clear();
         self.buffer = EditorBuffer::default();
         self.reload_metadata();
-        if let Some(first) = self.notes.first().map(|n| n.path.clone()) {
-            self.open_note(&first);
+        self.restore_workspace_state();
+        if self.active_path.is_none() {
+            if let Some(first) = self.notes.first().map(|n| n.path.clone()) {
+                self.open_note(&first);
+            }
         }
         self.status = format!(
             "Opened vault {} ({} notes)",
@@ -554,11 +571,30 @@ impl GrapheneApp {
     }
 
     fn open_note(&mut self, rel_path: &str) {
-        if self.active_path.as_deref() != Some(rel_path) {
+        self.open_note_with_history(rel_path, true);
+    }
+
+    fn open_note_with_history(&mut self, rel_path: &str, record_history: bool) {
+        let prev = self.active_path.clone();
+        if prev.as_deref() != Some(rel_path) {
             self.flush_if_dirty();
         }
         match self.vault.read_note(rel_path) {
             Ok(raw) => {
+                if record_history {
+                    if let Some(p) = prev {
+                        if p != rel_path {
+                            self.history_back.push(p);
+                            if self.history_back.len() > 50 {
+                                self.history_back.remove(0);
+                            }
+                            self.history_forward.clear();
+                        }
+                    }
+                }
+                if !self.open_tabs.iter().any(|t| t == rel_path) {
+                    self.open_tabs.push(rel_path.to_string());
+                }
                 self.active_path = Some(rel_path.to_string());
                 self.buffer = EditorBuffer::from_markdown(&raw);
                 self.editor_layout_cache.0.borrow_mut().clear();
@@ -569,11 +605,191 @@ impl GrapheneApp {
                     .unwrap_or_default();
                 self.confirm_delete = false;
                 self.focus_area = FocusArea::Editor;
+                self.save_workspace_state();
                 self.status = format!("Opened {rel_path}");
             }
             Err(err) => {
                 self.status = format!("Error opening {rel_path}: {err}");
             }
+        }
+    }
+
+    fn close_tab(&mut self, rel_path: &str) {
+        if self.active_path.as_deref() == Some(rel_path) {
+            self.flush_if_dirty();
+        }
+        if let Some(pos) = self.open_tabs.iter().position(|t| t == rel_path) {
+            self.open_tabs.remove(pos);
+            if self.active_path.as_deref() == Some(rel_path) {
+                let next = if pos > 0 {
+                    self.open_tabs.get(pos - 1).cloned()
+                } else {
+                    self.open_tabs.first().cloned()
+                };
+                if let Some(n) = next {
+                    self.open_note_with_history(&n, false);
+                } else {
+                    self.active_path = None;
+                    self.buffer = EditorBuffer::default();
+                    self.links = None;
+                    self.mentions.clear();
+                    self.save_workspace_state();
+                }
+            } else {
+                self.save_workspace_state();
+            }
+        }
+    }
+
+    fn navigate_back(&mut self) {
+        let Some(prev) = self.history_back.pop() else {
+            return;
+        };
+        if let Some(cur) = self.active_path.clone() {
+            self.history_forward.push(cur);
+        }
+        self.open_note_with_history(&prev, false);
+    }
+
+    fn navigate_forward(&mut self) {
+        let Some(next) = self.history_forward.pop() else {
+            return;
+        };
+        if let Some(cur) = self.active_path.clone() {
+            self.history_back.push(cur);
+        }
+        self.open_note_with_history(&next, false);
+    }
+
+    fn save_workspace_state(&self) {
+        let path = self.vault.meta_dir().join("workspace.json");
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let tabs: Vec<String> = self
+            .open_tabs
+            .iter()
+            .map(|t| format!("\"{}\"", esc(t)))
+            .collect();
+        let active = match &self.active_path {
+            Some(a) => format!("\"{}\"", esc(a)),
+            None => "null".to_string(),
+        };
+        let json = format!(
+            "{{\n  \"open_tabs\": [{}],\n  \"active_path\": {active},\n  \"show_left\": {},\n  \"show_right\": {}\n}}\n",
+            tabs.join(", "),
+            self.show_left,
+            self.show_right
+        );
+        let _ = fs::write(path, json);
+    }
+
+    fn restore_workspace_state(&mut self) {
+        let path = self.vault.meta_dir().join("workspace.json");
+        let Ok(raw) = fs::read_to_string(path) else {
+            return;
+        };
+        if raw.contains("\"show_left\": false") {
+            self.show_left = false;
+        }
+        if raw.contains("\"show_right\": false") {
+            self.show_right = false;
+        }
+        if let Some(start) = raw.find("\"open_tabs\": [") {
+            let rest = &raw[start + 14..];
+            if let Some(end) = rest.find(']') {
+                for tok in rest[..end].split(',') {
+                    let clean = tok.trim().trim_matches('"');
+                    if !clean.is_empty() && self.notes.iter().any(|n| n.path == clean) {
+                        if !self.open_tabs.iter().any(|t| t == clean) {
+                            self.open_tabs.push(clean.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(start) = raw.find("\"active_path\": \"") {
+            let rest = &raw[start + 16..];
+            if let Some(end) = rest.find('"') {
+                let target = rest[..end].to_string();
+                if self.notes.iter().any(|n| n.path == target) {
+                    self.open_note_with_history(&target, false);
+                }
+            }
+        }
+    }
+
+    fn command_palette_items(&self) -> Vec<(&'static str, &'static str, &'static str)> {
+        let all: &[(&str, &str, &str)] = &[
+            ("new", "New Note", "Cmd+N"),
+            ("daily", "Open Daily Note", "Cmd+D"),
+            ("save", "Save Active Note", "Cmd+S"),
+            ("close-tab", "Close Active Tab", "Cmd+W"),
+            ("back", "Navigate Back", "Cmd+["),
+            ("forward", "Navigate Forward", "Cmd+]"),
+            ("search", "Search Vault", "Cmd+K"),
+            ("switcher", "Quick Switcher", "Cmd+O"),
+            ("graph", "Toggle Graph View", ""),
+            ("settings", "Appearance & Theme Settings", ""),
+            ("theme", "Toggle Dark / Light Mode", ""),
+            ("left", "Toggle Left Sidebar", ""),
+            ("right", "Toggle Right Panel", ""),
+            ("edit", "Switch to Edit Mode", ""),
+            ("split", "Switch to Split Mode", ""),
+            ("preview", "Switch to Preview Mode", ""),
+        ];
+        let q = self.palette_query.trim().to_lowercase();
+        all.iter()
+            .copied()
+            .filter(|(_, label, _)| q.is_empty() || label.to_lowercase().contains(&q))
+            .collect()
+    }
+
+    fn execute_palette_action(&mut self, id: &str) {
+        self.focus_area = FocusArea::Editor;
+        match id {
+            "new" => {
+                self.new_note_title.clear();
+                self.focus_area = FocusArea::NewNote;
+            }
+            "daily" => self.open_daily_note(),
+            "save" => self.save_active_note(),
+            "close-tab" => {
+                if let Some(p) = self.active_path.clone() {
+                    self.close_tab(&p);
+                }
+            }
+            "back" => self.navigate_back(),
+            "forward" => self.navigate_forward(),
+            "search" => self.focus_area = FocusArea::Search,
+            "switcher" => {
+                self.switcher_query.clear();
+                self.switcher_selected = 0;
+                self.focus_area = FocusArea::QuickSwitcher;
+            }
+            "graph" => self.show_graph = !self.show_graph,
+            "settings" => self.show_settings = !self.show_settings,
+            "theme" => {
+                self.dark_mode = !self.dark_mode;
+                self.theme_config.mode = if self.dark_mode {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                };
+                let _ = self
+                    .theme_config
+                    .save_to(&ThemeConfig::vault_theme_path(self.vault.root()));
+            }
+            "left" => {
+                self.show_left = !self.show_left;
+                self.save_workspace_state();
+            }
+            "right" => {
+                self.show_right = !self.show_right;
+                self.save_workspace_state();
+            }
+            "edit" => self.view_mode = ViewMode::Edit,
+            "split" => self.view_mode = ViewMode::Split,
+            "preview" => self.view_mode = ViewMode::Preview,
+            _ => {}
         }
     }
 
@@ -927,10 +1143,34 @@ impl GrapheneApp {
                     cx.notify();
                     return;
                 }
-                "o" | "p" => {
+                "o" => {
                     self.switcher_query.clear();
                     self.switcher_selected = 0;
                     self.focus_area = FocusArea::QuickSwitcher;
+                    cx.notify();
+                    return;
+                }
+                "p" => {
+                    self.palette_query.clear();
+                    self.palette_selected = 0;
+                    self.focus_area = FocusArea::CommandPalette;
+                    cx.notify();
+                    return;
+                }
+                "w" => {
+                    if let Some(p) = self.active_path.clone() {
+                        self.close_tab(&p);
+                    }
+                    cx.notify();
+                    return;
+                }
+                "[" => {
+                    self.navigate_back();
+                    cx.notify();
+                    return;
+                }
+                "]" => {
+                    self.navigate_forward();
                     cx.notify();
                     return;
                 }
@@ -1140,6 +1380,44 @@ impl GrapheneApp {
                     }
                 }
             },
+            FocusArea::CommandPalette => {
+                let items = self.command_palette_items();
+                match ks.key.as_str() {
+                    "escape" => self.focus_area = FocusArea::Editor,
+                    "backspace" => {
+                        self.palette_query.pop();
+                        self.palette_selected = 0;
+                    }
+                    "down" => {
+                        if !items.is_empty() {
+                            self.palette_selected = (self.palette_selected + 1) % items.len();
+                        }
+                    }
+                    "up" => {
+                        if !items.is_empty() {
+                            self.palette_selected = if self.palette_selected == 0 {
+                                items.len() - 1
+                            } else {
+                                self.palette_selected - 1
+                            };
+                        }
+                    }
+                    "enter" => {
+                        if let Some((id, _, _)) = items.get(self.palette_selected) {
+                            let action = *id;
+                            self.execute_palette_action(action);
+                        } else {
+                            self.focus_area = FocusArea::Editor;
+                        }
+                    }
+                    _ => {
+                        if let Some(ch) = ks.key_char.as_deref() {
+                            self.palette_query.push_str(ch);
+                            self.palette_selected = 0;
+                        }
+                    }
+                }
+            }
             FocusArea::QuickSwitcher => {
                 let hits = self.switcher_results();
                 match ks.key.as_str() {
@@ -2802,6 +3080,116 @@ impl Render for GrapheneApp {
                     .h_full()
                     .flex()
                     .flex_col()
+                    .when(!self.open_tabs.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .h(px(30.))
+                                .w_full()
+                                .px_2()
+                                .bg(rgb(ribbon_bg))
+                                .border_b_1()
+                                .border_color(rgb(pal.border))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .id("nav-back")
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .text_xs()
+                                        .text_color(rgb(if self.history_back.is_empty() {
+                                            0x4b5263
+                                        } else {
+                                            pal.text
+                                        }))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(pal.bg_hover)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.navigate_back();
+                                            cx.notify();
+                                        }))
+                                        .child("‹"),
+                                )
+                                .child(
+                                    div()
+                                        .id("nav-fwd")
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .text_xs()
+                                        .text_color(rgb(if self.history_forward.is_empty() {
+                                            0x4b5263
+                                        } else {
+                                            pal.text
+                                        }))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(pal.bg_hover)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.navigate_forward();
+                                            cx.notify();
+                                        }))
+                                        .child("›"),
+                                )
+                                .children(self.open_tabs.clone().into_iter().enumerate().map(
+                                    |(ti, tab_path)| {
+                                        let is_active =
+                                            self.active_path.as_deref() == Some(tab_path.as_str());
+                                        let label = Path::new(&tab_path)
+                                            .file_stem()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or(&tab_path)
+                                            .to_string();
+                                        let open_p = tab_path.clone();
+                                        let close_p = tab_path;
+                                        div()
+                                            .id(("tab-item", ti))
+                                            .px_2p5()
+                                            .py_0p5()
+                                            .rounded_t_md()
+                                            .bg(rgb(if is_active { pal.bg } else { ribbon_bg }))
+                                            .border_1()
+                                            .border_color(rgb(if is_active {
+                                                pal.border
+                                            } else {
+                                                ribbon_bg
+                                            }))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .text_xs()
+                                            .text_color(rgb(if is_active {
+                                                pal.text
+                                            } else {
+                                                pal.muted
+                                            }))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(pal.bg_hover)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.open_note(&open_p);
+                                                cx.notify();
+                                            }))
+                                            .child(SharedString::from(label))
+                                            .child(
+                                                div()
+                                                    .id(("tab-close", ti))
+                                                    .text_color(rgb(pal.muted))
+                                                    .hover(|s| s.text_color(rgb(0xf87171)))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.close_tab(&close_p);
+                                                        cx.notify();
+                                                    }))
+                                                    .child("×"),
+                                            )
+                                    },
+                                )),
+                        )
+                    })
                     .child(
                         div()
                             .px_4()
@@ -3255,10 +3643,117 @@ impl Render for GrapheneApp {
             .when(self.show_graph, |el| {
                 el.child(self.render_graph_modal(pal, cx))
             })
+            .when(self.focus_area == FocusArea::CommandPalette, |el| {
+                el.child(self.render_command_palette(pal, cx))
+            })
     }
 }
 
 impl GrapheneApp {
+    fn render_command_palette(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let items = self.command_palette_items();
+        let selected = self.palette_selected.min(items.len().saturating_sub(1));
+        let query_display = if self.palette_query.is_empty() {
+            "Type a command...".to_string()
+        } else {
+            self.palette_query.clone()
+        };
+
+        div()
+            .id("palette-overlay")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_start()
+            .justify_center()
+            .pt(px(90.))
+            .child(
+                div()
+                    .id("palette-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .bg(gpui::rgba(0x00000088))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.focus_area = FocusArea::Editor;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id("palette-card")
+                    .relative()
+                    .w(px(520.))
+                    .max_h(px(420.))
+                    .rounded(px(self.theme_config.typography.border_radius))
+                    .bg(rgb(pal.bg_elev))
+                    .border_1()
+                    .border_color(rgb(pal.border))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px_4()
+                            .py_3()
+                            .border_b_1()
+                            .border_color(rgb(pal.border))
+                            .text_sm()
+                            .text_color(rgb(if self.palette_query.is_empty() {
+                                pal.muted
+                            } else {
+                                pal.text
+                            }))
+                            .child(SharedString::from(format!("⌘ {query_display}"))),
+                    )
+                    .child(
+                        div()
+                            .id("palette-list")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .p_2()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .children(items.into_iter().enumerate().map(|(i, (id, label, sc))| {
+                                let is_sel = i == selected;
+                                div()
+                                    .id(("pal-item", i))
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .bg(rgb(if is_sel { pal.bg_active } else { pal.bg_elev }))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_sm()
+                                    .text_color(rgb(if is_sel {
+                                        pal.accent_bright
+                                    } else {
+                                        pal.text
+                                    }))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(pal.bg_hover)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.execute_palette_action(id);
+                                        cx.notify();
+                                    }))
+                                    .child(label)
+                                    .when(!sc.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(pal.muted))
+                                                .child(sc),
+                                        )
+                                    })
+                            })),
+                    ),
+            )
+    }
+
     fn render_graph_modal(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let border_radius = self.theme_config.typography.border_radius;
         let center = if self.graph_local_only {
