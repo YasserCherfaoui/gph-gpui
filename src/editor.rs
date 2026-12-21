@@ -543,11 +543,65 @@ impl EditorBuffer {
         self.cursor.col = self.line_len(self.cursor.row);
     }
 
-    pub fn set_cursor_row(&mut self, row: usize) {
-        let clamped = row.min(self.lines.len().saturating_sub(1));
-        self.cursor.row = clamped;
-        self.cursor.col = self.cursor.col.min(self.line_len(clamped));
-        self.anchor = None;
+    pub fn move_doc_start(&mut self, extend: bool) {
+        self.prepare_move(extend);
+        self.cursor = Cursor { row: 0, col: 0 };
+    }
+
+    pub fn move_doc_end(&mut self, extend: bool) {
+        self.prepare_move(extend);
+        let last_row = self.lines.len().saturating_sub(1);
+        let last_col = self.line_len(last_row);
+        self.cursor = Cursor {
+            row: last_row,
+            col: last_col,
+        };
+    }
+
+    pub fn delete_to_line_start(&mut self) {
+        if self.selection().is_some() {
+            self.push_undo();
+            self.delete_selection_inner();
+            return;
+        }
+        if self.cursor.col == 0 {
+            return;
+        }
+        self.push_undo();
+        let end = self.cursor;
+        self.cursor.col = 0;
+        self.anchor = Some(end);
+        self.delete_selection_inner();
+    }
+
+    pub fn set_cursor(&mut self, row: usize, col: usize, extend: bool) {
+        self.prepare_move(extend);
+        let clamped_row = row.min(self.lines.len().saturating_sub(1));
+        let clamped_col = col.min(self.line_len(clamped_row));
+        self.cursor = Cursor {
+            row: clamped_row,
+            col: clamped_col,
+        };
+    }
+
+    /// Split `row` into `(before, selected, after)` slices for exact selection rendering.
+    pub fn split_row_selection(&self, row: usize) -> (&str, &str, &str) {
+        let line = self.lines[row].as_str();
+        let Some((start, end)) = self.selection() else {
+            return (line, "", "");
+        };
+        if row < start.row || row > end.row {
+            return (line, "", "");
+        }
+        let s_col = if row == start.row { start.col } else { 0 };
+        let e_col = if row == end.row {
+            end.col
+        } else {
+            self.line_len(row)
+        };
+        let s_byte = char_to_byte_idx(line, s_col);
+        let e_byte = char_to_byte_idx(line, e_col);
+        (&line[..s_byte], &line[s_byte..e_byte], &line[e_byte..])
     }
 
     pub fn line_len(&self, row: usize) -> usize {
@@ -559,14 +613,6 @@ impl EditorBuffer {
         let line = &self.lines[self.cursor.row];
         let byte_idx = char_to_byte_idx(line, self.cursor.col);
         (&line[..byte_idx], &line[byte_idx..])
-    }
-
-    /// Whether any part of `row` falls inside the active selection.
-    pub fn is_row_selected(&self, row: usize) -> bool {
-        let Some((start, end)) = self.selection() else {
-            return false;
-        };
-        row >= start.row && row <= end.row
     }
 }
 
@@ -683,5 +729,28 @@ mod tests {
         assert_eq!(wl.wiki_link_query().as_deref(), Some("Arch"));
         wl.insert_wiki_link_completion("Architecture");
         assert_eq!(wl.lines, vec!["See [[Architecture]]"]);
+    }
+
+    #[test]
+    fn line_doc_navigation_and_exact_selection_slices() {
+        let mut buf = EditorBuffer::from_markdown("alpha beta\ngamma delta\nepsilon");
+        buf.move_doc_end(false);
+        assert_eq!((buf.cursor.row, buf.cursor.col), (2, 7));
+
+        buf.move_home(true);
+        assert_eq!(buf.split_row_selection(2), ("", "epsilon", ""));
+
+        buf.move_doc_start(false);
+        buf.move_end(false);
+        assert_eq!((buf.cursor.row, buf.cursor.col), (0, 10));
+
+        buf.set_cursor(0, 2, false);
+        buf.set_cursor(0, 7, true);
+        assert_eq!(buf.split_row_selection(0), ("al", "pha b", "eta"));
+
+        buf.set_cursor(0, 5, false);
+        buf.delete_to_line_start();
+        assert_eq!(buf.lines[0], " beta");
+        assert_eq!(buf.cursor.col, 0);
     }
 }

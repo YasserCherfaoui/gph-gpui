@@ -1,4 +1,4 @@
-use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 /// An inline styled span inside a Markdown preview block.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,7 +16,8 @@ pub enum InlineSpan {
 pub enum PreviewBlock {
     Heading { level: u8, text: String },
     Paragraph { spans: Vec<InlineSpan> },
-    CodeBlock { text: String },
+    CodeBlock { lang: String, text: String },
+    Mermaid { source: String },
     BlockQuote { text: String },
     ListItem {
         ordered: bool,
@@ -31,6 +32,7 @@ pub fn parse_preview_blocks(markdown: &str) -> Vec<PreviewBlock> {
     let mut blocks = Vec::new();
     let mut current_heading: Option<u8> = None;
     let mut in_code_block = false;
+    let mut code_lang = String::new();
     let mut in_blockquote = false;
     let mut list_stack: Vec<Option<u64>> = Vec::new();
     let mut in_item = false;
@@ -72,16 +74,28 @@ pub fn parse_preview_blocks(markdown: &str) -> Vec<PreviewBlock> {
                     text_buf.clear();
                 }
             }
-            Event::Start(Tag::CodeBlock(_)) => {
+            Event::Start(Tag::CodeBlock(kind)) => {
                 flush_inline(&mut span_buf, &mut blocks, in_blockquote);
                 in_code_block = true;
+                code_lang = match kind {
+                    CodeBlockKind::Fenced(info) => info
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase(),
+                    CodeBlockKind::Indented => String::new(),
+                };
                 text_buf.clear();
             }
             Event::End(TagEnd::CodeBlock) => {
                 in_code_block = false;
-                blocks.push(PreviewBlock::CodeBlock {
-                    text: text_buf.trim_end_matches('\n').to_string(),
-                });
+                let text = text_buf.trim_end_matches('\n').to_string();
+                let lang = std::mem::take(&mut code_lang);
+                if lang == "mermaid" {
+                    blocks.push(PreviewBlock::Mermaid { source: text });
+                } else {
+                    blocks.push(PreviewBlock::CodeBlock { lang, text });
+                }
                 text_buf.clear();
             }
             Event::Start(Tag::BlockQuote(_)) => {
@@ -285,5 +299,13 @@ mod tests {
             .iter()
             .any(|s| matches!(s, InlineSpan::WikiLink { target, label } if target == "Note A" && label == "Alias")));
         assert!(matches!(&blocks[2], PreviewBlock::ListItem { .. }));
+    }
+
+    #[test]
+    fn preserves_code_lang_and_detects_mermaid() {
+        let md = "```rust\nfn main() {}\n```\n\n```mermaid\nflowchart LR\n  A[Start] --> B[End]\n```\n";
+        let blocks = parse_preview_blocks(md);
+        assert!(matches!(&blocks[0], PreviewBlock::CodeBlock { lang, .. } if lang == "rust"));
+        assert!(matches!(&blocks[1], PreviewBlock::Mermaid { .. }));
     }
 }

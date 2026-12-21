@@ -1,4 +1,5 @@
 mod editor;
+mod mermaid;
 mod preview;
 
 use std::collections::{BTreeMap, HashSet};
@@ -562,6 +563,32 @@ impl GrapheneApp {
                     cx.notify();
                     return;
                 }
+                "left" if self.focus_area == FocusArea::Editor => {
+                    self.buffer.move_home(shift);
+                    cx.notify();
+                    return;
+                }
+                "right" if self.focus_area == FocusArea::Editor => {
+                    self.buffer.move_end(shift);
+                    cx.notify();
+                    return;
+                }
+                "up" if self.focus_area == FocusArea::Editor => {
+                    self.buffer.move_doc_start(shift);
+                    cx.notify();
+                    return;
+                }
+                "down" if self.focus_area == FocusArea::Editor => {
+                    self.buffer.move_doc_end(shift);
+                    cx.notify();
+                    return;
+                }
+                "backspace" if self.focus_area == FocusArea::Editor => {
+                    self.buffer.delete_to_line_start();
+                    self.mark_edited();
+                    cx.notify();
+                    return;
+                }
                 "b" if self.focus_area == FocusArea::Editor => {
                     self.buffer.wrap_selection("**");
                     self.mark_edited();
@@ -906,12 +933,35 @@ impl GrapheneApp {
             .children((0..line_count).map(|row_idx| {
                 let line = &self.buffer.lines[row_idx];
                 let is_active = is_editing && row_idx == self.buffer.cursor.row;
-                let is_selected = self.buffer.is_row_selected(row_idx);
+                let (sel_before, sel_mid, sel_after) = self.buffer.split_row_selection(row_idx);
+                let has_sel = !sel_mid.is_empty();
                 let rtl = is_rtl_line(line);
                 let line_num = format!("{:>3}", row_idx + 1);
                 let color = line_tint(line);
 
-                let content_el = if is_active {
+                let content_el = if has_sel {
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_row()
+                        .when(rtl, |d| d.justify_end())
+                        .when(!sel_before.is_empty(), |d| {
+                            d.child(SharedString::from(sel_before.to_string()))
+                        })
+                        .child(
+                            div()
+                                .bg(rgb(0x2a4a82))
+                                .text_color(rgb(0xffffff))
+                                .rounded_xs()
+                                .child(SharedString::from(sel_mid.to_string())),
+                        )
+                        .when(is_active, |d| {
+                            d.child(div().w(px(2.)).h(px(16.)).bg(rgb(ACCENT)))
+                        })
+                        .when(!sel_after.is_empty(), |d| {
+                            d.child(SharedString::from(sel_after.to_string()))
+                        })
+                } else if is_active {
                     let (before, after) = self.buffer.split_active_line();
                     div()
                         .flex_1()
@@ -945,18 +995,24 @@ impl GrapheneApp {
                     .px_2()
                     .py_0p5()
                     .rounded_sm()
-                    .bg(if is_selected {
-                        rgb(BG_ACTIVE)
-                    } else if is_active {
+                    .bg(if is_active {
                         rgb(0x181d29)
                     } else {
                         rgb(BG)
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.focus_area = FocusArea::Editor;
-                        this.buffer.set_cursor_row(row_idx);
-                        cx.notify();
-                    }))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            this.focus_area = FocusArea::Editor;
+                            // Estimate column from Menlo monospace advance width (~0.60 * font_size)
+                            let text_left = 270.0 + 16.0 + 8.0 + 28.0 + 12.0;
+                            let rel_x = (f32::from(ev.position.x) - text_left).max(0.0);
+                            let char_w = (this.font_size * 0.60).max(6.0);
+                            let col = (rel_x / char_w).round() as usize;
+                            this.buffer.set_cursor(row_idx, col, ev.modifiers.shift);
+                            cx.notify();
+                        }),
+                    )
                     .child(
                         div()
                             .w(px(28.))
@@ -1010,17 +1066,145 @@ impl GrapheneApp {
                         .children(render_inline_spans(spans, idx * 1000, cx))
                         .into_any_element()
                 }
-                PreviewBlock::CodeBlock { text } => div()
-                    .p_3()
-                    .rounded_md()
-                    .bg(rgb(CODE_BG))
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .font_family("Menlo")
-                    .text_xs()
-                    .text_color(rgb(TEXT))
-                    .child(SharedString::from(text))
-                    .into_any_element(),
+                PreviewBlock::CodeBlock { lang, text } => {
+                    let highlighted = gph_core::highlight_code(&lang, &text, self.dark_mode);
+                    let code_bg = if self.dark_mode { CODE_BG } else { 0xf4f6fa };
+                    let border_col = if self.dark_mode { BORDER } else { 0xd5dce8 };
+                    div()
+                        .p_3()
+                        .rounded_md()
+                        .bg(rgb(code_bg))
+                        .border_1()
+                        .border_color(rgb(border_col))
+                        .font_family("Menlo")
+                        .text_xs()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .when(!lang.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .mb_1()
+                                    .child(SharedString::from(lang)),
+                            )
+                        })
+                        .children(highlighted.into_iter().map(|line_spans| {
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .children(line_spans.into_iter().map(|s| {
+                                    div()
+                                        .text_color(rgb(s.rgb))
+                                        .child(SharedString::from(s.text))
+                                }))
+                        }))
+                        .into_any_element()
+                }
+                PreviewBlock::Mermaid { source } => {
+                    let code_bg = if self.dark_mode { CODE_BG } else { 0xf4f6fa };
+                    let border_col = if self.dark_mode { BORDER } else { 0xd5dce8 };
+                    if let Some(diagram) = mermaid::parse_flowchart(&source) {
+                        let is_horiz = diagram.dir == mermaid::FlowDir::Horizontal;
+                        div()
+                            .p_4()
+                            .rounded_md()
+                            .bg(rgb(code_bg))
+                            .border_1()
+                            .border_color(rgb(border_col))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(TAG_COLOR))
+                                    .child("mermaid diagram"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .children(diagram.edges.into_iter().map(|edge| {
+                                        let arrow = if is_horiz { "→" } else { "↓" };
+                                        div()
+                                            .flex()
+                                            .when(is_horiz, |d| d.flex_row().items_center())
+                                            .when(!is_horiz, |d| d.flex_col().items_start())
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .px_3()
+                                                    .py_1()
+                                                    .rounded_md()
+                                                    .bg(rgb(BG_ACTIVE))
+                                                    .border_1()
+                                                    .border_color(rgb(ACCENT))
+                                                    .text_color(rgb(TEXT))
+                                                    .text_xs()
+                                                    .child(SharedString::from(edge.from_label)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(ACCENT))
+                                                    .child(SharedString::from(match edge.edge_label {
+                                                        Some(l) => format!("{arrow} {l}"),
+                                                        None => arrow.to_string(),
+                                                    })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_3()
+                                                    .py_1()
+                                                    .rounded_md()
+                                                    .bg(rgb(BG_ACTIVE))
+                                                    .border_1()
+                                                    .border_color(rgb(TAG_COLOR))
+                                                    .text_color(rgb(TEXT))
+                                                    .text_xs()
+                                                    .child(SharedString::from(edge.to_label)),
+                                            )
+                                    }))
+                                    .children(diagram.standalone_nodes.into_iter().map(|lbl| {
+                                        div()
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(rgb(BG_ACTIVE))
+                                            .border_1()
+                                            .border_color(rgb(ACCENT))
+                                            .text_color(rgb(TEXT))
+                                            .text_xs()
+                                            .child(SharedString::from(lbl))
+                                    })),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .p_3()
+                            .rounded_md()
+                            .bg(rgb(code_bg))
+                            .border_1()
+                            .border_color(rgb(border_col))
+                            .font_family("Menlo")
+                            .text_xs()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(TAG_COLOR))
+                                    .child("mermaid (unsupported diagram type — showing source)"),
+                            )
+                            .child(div().text_color(rgb(MUTED)).child(SharedString::from(source)))
+                            .into_any_element()
+                    }
+                }
                 PreviewBlock::BlockQuote { text } => {
                     let rtl = is_rtl_line(&text);
                     div()
