@@ -18,9 +18,10 @@ use gpui::{
 };
 use gph_core::index::IndexedNote;
 use gph_core::{
-    build_tag_tree, extract_headings, linkify_mention, list_templates, load_and_render_template,
-    parse_frontmatter_properties, parse_hex_color, remove_frontmatter_property, Bookmarks, Index,
-    MentionHit, NoteLinks, SearchHit, TagCount, ThemeConfig, ThemeMode, Vault,
+    build_tag_tree, classify_embed, extract_headings, linkify_mention, list_templates,
+    load_and_render_template, parse_frontmatter_properties, parse_hex_color,
+    remove_frontmatter_property, resolve_embed_path, resolve_transclusion, Bookmarks, EmbedKind,
+    Index, MentionHit, NoteLinks, SearchHit, TagCount, ThemeConfig, ThemeMode, Vault,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use preview::{parse_preview_blocks, InlineSpan, PreviewBlock};
@@ -1847,6 +1848,128 @@ impl GrapheneApp {
                                 .children(render_inline_spans(spans, idx * 1000, cx)),
                         )
                         .into_any_element()
+                }
+                PreviewBlock::Embed {
+                    target,
+                    heading,
+                    alias,
+                } => {
+                    let active_rel = self.active_path.as_deref().unwrap_or("");
+                    let kind = classify_embed(&target);
+                    let display = alias.unwrap_or_else(|| match &heading {
+                        Some(h) => format!("{target}#{h}"),
+                        None => target.clone(),
+                    });
+                    match kind {
+                        EmbedKind::Image => {
+                            if let Some(abs) = resolve_embed_path(&self.vault, active_rel, &target)
+                            {
+                                div()
+                                    .p_2()
+                                    .rounded_md()
+                                    .bg(rgb(pal.bg_elev))
+                                    .border_1()
+                                    .border_color(rgb(pal.border))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(img(abs).max_w_full().object_fit(ObjectFit::Contain))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(pal.muted))
+                                            .child(SharedString::from(display)),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(rgb(pal.bg_elev))
+                                    .border_1()
+                                    .border_color(rgb(pal.border))
+                                    .text_xs()
+                                    .text_color(rgb(pal.muted))
+                                    .child(SharedString::from(format!("Image not found: {target}")))
+                                    .into_any_element()
+                            }
+                        }
+                        EmbedKind::Pdf | EmbedKind::Audio => {
+                            let badge = if kind == EmbedKind::Pdf { "PDF" } else { "AUDIO" };
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .bg(rgb(pal.bg_elev))
+                                .border_1()
+                                .border_color(rgb(pal.border))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgb(pal.bg_active))
+                                        .text_color(rgb(pal.accent_bright))
+                                        .child(badge),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(rgb(pal.text))
+                                        .child(SharedString::from(display)),
+                                )
+                                .into_any_element()
+                        }
+                        EmbedKind::Note => {
+                            let mut visited = HashSet::new();
+                            let excerpt = resolve_transclusion(
+                                &self.vault,
+                                active_rel,
+                                &target,
+                                heading.as_deref(),
+                                &mut visited,
+                                4,
+                            )
+                            .unwrap_or_else(|| format!("Embed not found: {target}"));
+                            let open_target = target.clone();
+                            div()
+                                .id(("embed-note", idx))
+                                .p_3()
+                                .rounded_md()
+                                .bg(rgb(pal.bg_elev))
+                                .border_l_2()
+                                .border_color(rgb(pal.accent))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(pal.bg_hover)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_wiki_link(&open_target);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(pal.accent_bright))
+                                        .child(SharedString::from(format!("↗ {display}"))),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(pal.text))
+                                        .whitespace_normal()
+                                        .child(SharedString::from(excerpt)),
+                                )
+                                .into_any_element()
+                        }
+                    }
                 }
                 PreviewBlock::FootnoteDef { label, text } => div()
                     .flex()

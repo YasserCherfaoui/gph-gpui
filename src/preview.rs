@@ -53,6 +53,11 @@ pub enum PreviewBlock {
         label: String,
         text: String,
     },
+    Embed {
+        target: String,
+        heading: Option<String>,
+        alias: Option<String>,
+    },
     ListItem {
         ordered: bool,
         index: usize,
@@ -113,6 +118,12 @@ pub fn parse_preview_blocks(markdown: &str) -> Vec<PreviewBlock> {
             if trimmed.starts_with("$$") && trimmed.ends_with("$$") && trimmed.len() >= 4 {
                 let expr = trimmed[2..trimmed.len() - 2].trim().to_string();
                 out.push(PreviewBlock::MathBlock { expr });
+            } else if let Some((target, heading, alias)) = parse_standalone_embed(trimmed) {
+                out.push(PreviewBlock::Embed {
+                    target,
+                    heading,
+                    alias,
+                });
             } else {
                 out.push(PreviewBlock::Paragraph { spans });
             }
@@ -339,6 +350,27 @@ pub fn parse_preview_blocks(markdown: &str) -> Vec<PreviewBlock> {
     }
 
     blocks
+}
+
+/// Parse a standalone Obsidian embed line like `![[image.png|Alt]]` or `![[Note#Heading]]`.
+fn parse_standalone_embed(text: &str) -> Option<(String, Option<String>, Option<String>)> {
+    let trimmed = text.trim();
+    let inner = trimmed.strip_prefix("![[")?.strip_suffix("]]")?;
+    let (target_and_h, alias) = match inner.split_once('|') {
+        Some((l, r)) => {
+            let a = r.trim();
+            (l.trim(), (!a.is_empty()).then(|| a.to_string()))
+        }
+        None => (inner.trim(), None),
+    };
+    let (target, heading) = match target_and_h.split_once('#') {
+        Some((t, h)) => {
+            let ht = h.trim();
+            (t.trim().to_string(), (!ht.is_empty()).then(|| ht.to_string()))
+        }
+        None => (target_and_h.to_string(), None),
+    };
+    (!target.is_empty()).then_some((target, heading, alias))
 }
 
 /// Detect Obsidian-style callouts: `[!NOTE] Optional title\nBody...`
