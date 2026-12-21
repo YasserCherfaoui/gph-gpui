@@ -196,6 +196,27 @@ enum ViewMode {
     Preview,
 }
 
+struct MermaidModalState {
+    title: String,
+    svg_bytes: Vec<u8>,
+    base_width: f32,
+    base_height: f32,
+    zoom: f32,
+}
+
+fn parse_svg_dims(svg: &str) -> (f32, f32) {
+    let header = svg.lines().next().unwrap_or(svg);
+    let extract = |attr: &str| -> Option<f32> {
+        let needle = format!("{attr}=\"");
+        let start = header.find(&needle)? + needle.len();
+        let end = header[start..].find('"')?;
+        header[start..start + end].trim().parse::<f32>().ok()
+    };
+    let w = extract("width").unwrap_or(640.0).max(120.0);
+    let h = extract("height").unwrap_or(400.0).max(80.0);
+    (w, h)
+}
+
 struct GrapheneApp {
     vault: Vault,
     index: Index,
@@ -217,6 +238,7 @@ struct GrapheneApp {
     sort_mode: SortMode,
     theme_config: ThemeConfig,
     show_settings: bool,
+    mermaid_modal: Option<MermaidModalState>,
     settings_color_input: String,
     new_preset_name: String,
     dark_mode: bool,
@@ -288,6 +310,7 @@ impl GrapheneApp {
             sort_mode: SortMode::Alpha,
             theme_config,
             show_settings: false,
+            mermaid_modal: None,
             settings_color_input: String::new(),
             new_preset_name: String::new(),
             dark_mode,
@@ -867,6 +890,33 @@ impl GrapheneApp {
             }
         }
 
+        // Mermaid fullscreen viewer keyboard shortcuts take priority while open.
+        if let Some(ref mut modal) = self.mermaid_modal {
+            match ks.key.as_str() {
+                "escape" => {
+                    self.mermaid_modal = None;
+                    cx.notify();
+                    return;
+                }
+                "+" | "=" => {
+                    modal.zoom = (modal.zoom + 0.25).min(4.0);
+                    cx.notify();
+                    return;
+                }
+                "-" | "_" => {
+                    modal.zoom = (modal.zoom - 0.25).max(0.25);
+                    cx.notify();
+                    return;
+                }
+                "0" => {
+                    modal.zoom = 1.0;
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         match self.focus_area {
             FocusArea::Search => match ks.key.as_str() {
                 "escape" => self.focus_area = FocusArea::Editor,
@@ -1389,10 +1439,17 @@ impl GrapheneApp {
                                 },
                             };
                             let svg = gph_mermaid::render_svg_themed(&diagram, &svg_theme);
+                            let (base_width, base_height) = parse_svg_dims(&svg);
+                            let svg_bytes = svg.into_bytes();
                             let image = Arc::new(Image::from_bytes(
                                 ImageFormat::Svg,
-                                svg.into_bytes(),
+                                svg_bytes.clone(),
                             ));
+                            let modal_title = format!("mermaid · {kind}");
+                            let title_for_btn = modal_title.clone();
+                            let bytes_for_btn = svg_bytes.clone();
+                            let title_for_img = modal_title.clone();
+                            let bytes_for_img = svg_bytes;
                             div()
                                 .p_3()
                                 .rounded_md()
@@ -1405,16 +1462,66 @@ impl GrapheneApp {
                                 .overflow_hidden()
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .text_color(rgb(pal.tag))
-                                        .child(SharedString::from(format!("mermaid · {kind}"))),
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(pal.tag))
+                                                .child(SharedString::from(modal_title)),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("mermaid-expand", idx))
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .text_xs()
+                                                .bg(rgb(pal.bg_elev))
+                                                .border_1()
+                                                .border_color(rgb(pal.border))
+                                                .text_color(rgb(pal.muted))
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(rgb(pal.bg_hover))
+                                                        .text_color(rgb(pal.text))
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.mermaid_modal = Some(MermaidModalState {
+                                                        title: title_for_btn.clone(),
+                                                        svg_bytes: bytes_for_btn.clone(),
+                                                        base_width,
+                                                        base_height,
+                                                        zoom: 1.0,
+                                                    });
+                                                    cx.notify();
+                                                }))
+                                                .child("⤢ Expand"),
+                                        ),
                                 )
                                 .child(
-                                    div().w_full().overflow_hidden().child(
-                                        img(image)
-                                            .max_w_full()
-                                            .object_fit(ObjectFit::Contain),
-                                    ),
+                                    div()
+                                        .id(("mermaid-preview", idx))
+                                        .w_full()
+                                        .overflow_hidden()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.mermaid_modal = Some(MermaidModalState {
+                                                title: title_for_img.clone(),
+                                                svg_bytes: bytes_for_img.clone(),
+                                                base_width,
+                                                base_height,
+                                                zoom: 1.0,
+                                            });
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            img(image)
+                                                .max_w_full()
+                                                .object_fit(ObjectFit::Contain),
+                                        ),
                                 )
                                 .into_any_element()
                         }
@@ -2354,10 +2461,206 @@ impl Render for GrapheneApp {
             .when(self.show_settings, |el| {
                 el.child(self.render_settings_modal(pal, cx))
             })
+            .when(self.mermaid_modal.is_some(), |el| {
+                el.child(self.render_mermaid_modal(pal, cx))
+            })
     }
 }
 
 impl GrapheneApp {
+    fn render_mermaid_modal(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let modal = self.mermaid_modal.as_ref().expect("checked is_some");
+        let border_radius = self.theme_config.typography.border_radius;
+        let zoom_pct = (modal.zoom * 100.0).round() as u32;
+        let scaled_w = (modal.base_width * modal.zoom).max(40.0);
+        let scaled_h = (modal.base_height * modal.zoom).max(40.0);
+        let image = Arc::new(Image::from_bytes(
+            ImageFormat::Svg,
+            modal.svg_bytes.clone(),
+        ));
+        let title = modal.title.clone();
+        let svg_for_copy = String::from_utf8_lossy(&modal.svg_bytes).to_string();
+
+        let btn_base = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .px_2p5()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(pal.bg))
+                .border_1()
+                .border_color(rgb(pal.border))
+                .text_xs()
+                .text_color(rgb(pal.text))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(pal.bg_hover)))
+                .child(label)
+        };
+
+        // Sibling backdrop behind card so clicking inside the viewer never closes it.
+        div()
+            .id("mermaid-modal-overlay")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .child(
+                div()
+                    .id("mermaid-modal-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .bg(gpui::rgba(0x000000cc))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.mermaid_modal = None;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id("mermaid-modal-card")
+                    .relative()
+                    .w_full()
+                    .h_full()
+                    .rounded(px(border_radius))
+                    .bg(rgb(pal.bg_elev))
+                    .border_1()
+                    .border_color(rgb(pal.border))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    // Toolbar header
+                    .child(
+                        div()
+                            .px_4()
+                            .py_2p5()
+                            .border_b_1()
+                            .border_color(rgb(pal.border))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_sm()
+                                    .text_color(rgb(pal.text))
+                                    .child(SharedString::from(title)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(btn_base("mermaid-zoom-out", "−").on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            if let Some(m) = this.mermaid_modal.as_mut() {
+                                                m.zoom = (m.zoom - 0.25).max(0.25);
+                                                cx.notify();
+                                            }
+                                        },
+                                    )))
+                                    .child(
+                                        div()
+                                            .id("mermaid-zoom-reset")
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(rgb(pal.bg))
+                                            .border_1()
+                                            .border_color(rgb(pal.border))
+                                            .text_xs()
+                                            .text_color(rgb(pal.accent_bright))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(pal.bg_hover)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(m) = this.mermaid_modal.as_mut() {
+                                                    m.zoom = 1.0;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(SharedString::from(format!("{zoom_pct}%"))),
+                                    )
+                                    .child(btn_base("mermaid-zoom-in", "+").on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            if let Some(m) = this.mermaid_modal.as_mut() {
+                                                m.zoom = (m.zoom + 0.25).min(4.0);
+                                                cx.notify();
+                                            }
+                                        },
+                                    )))
+                                    .child(btn_base("mermaid-copy-svg", "Copy SVG").on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                svg_for_copy.clone(),
+                                            ));
+                                            this.status = "Copied Mermaid SVG to clipboard"
+                                                .to_string();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .id("mermaid-modal-close")
+                                            .ml_2()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_md()
+                                            .text_color(rgb(pal.muted))
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(rgb(pal.bg_hover)).text_color(rgb(pal.text))
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.mermaid_modal = None;
+                                                cx.notify();
+                                            }))
+                                            .child("✕"),
+                                    ),
+                            ),
+                    )
+                    // Scrollable zoomed viewport
+                    .child(
+                        div()
+                            .id("mermaid-modal-scroll")
+                            .flex_1()
+                            .w_full()
+                            .overflow_scroll()
+                            .bg(rgb(if self.dark_mode { CODE_BG } else { 0xf4f6fa }))
+                            .p_6()
+                            .child(
+                                div()
+                                    .min_w_full()
+                                    .min_h_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        img(image)
+                                            .w(px(scaled_w))
+                                            .h(px(scaled_h))
+                                            .flex_shrink_0(),
+                                    ),
+                            ),
+                    )
+                    // Footer hint
+                    .child(
+                        div()
+                            .px_4()
+                            .py_1p5()
+                            .border_t_1()
+                            .border_color(rgb(pal.border))
+                            .text_xs()
+                            .text_color(rgb(pal.muted))
+                            .child("Esc: close  |  + / - : zoom (25%–400%)  |  0: reset  |  scroll to pan"),
+                    ),
+            )
+    }
+
     fn render_settings_modal(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let active_pal = self.theme_config.active_palette();
         let presets = ThemeConfig::list_all_presets(self.vault.root());
