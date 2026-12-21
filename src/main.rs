@@ -11,7 +11,8 @@ use std::time::Duration;
 use editor::EditorBuffer;
 use gpui::{
     div, prelude::*, px, rgb, size, App, Bounds, ClipboardItem, Context, FocusHandle, FontWeight,
-    KeyDownEvent, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    KeyDownEvent, PathPromptOptions, SharedString, TitlebarOptions, Window, WindowBounds,
+    WindowOptions,
 };
 use gph_core::index::IndexedNote;
 use gph_core::{Index, NoteLinks, SearchHit, TagCount, Vault};
@@ -173,17 +174,33 @@ impl GrapheneApp {
         }
     }
 
-    fn switch_vault_dialog(&mut self) {
-        let Some(folder) = rfd::FileDialog::new()
-            .set_title("Open or Initialize Graphene Vault")
-            .pick_folder()
-        else {
-            return;
-        };
+    fn switch_vault_dialog(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(SharedString::from("Open Vault")),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(folder) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                app.open_vault_path(&folder);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_vault_path(&mut self, folder: &Path) {
         let vault_res = if folder.join(".gph").is_dir() {
-            Vault::open(&folder)
+            Vault::open(folder)
         } else {
-            Vault::init(&folder)
+            Vault::init(folder)
         };
         let vault = match vault_res {
             Ok(v) => v,
@@ -869,8 +886,7 @@ impl Render for GrapheneApp {
                             .child(
                                 action_btn("btn-vault", "Open")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.switch_vault_dialog();
-                                        cx.notify();
+                                        this.switch_vault_dialog(cx);
                                     })),
                             )
                             .child(
