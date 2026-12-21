@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 
 use editor::{is_rtl_line, EditorBuffer};
 use gpui::{
-    div, prelude::*, px, rgb, size, App, Bounds, ClipboardItem, Context, FocusHandle, FontWeight,
-    KeyDownEvent, PathPromptOptions, SharedString, TitlebarOptions, Window, WindowBounds,
-    WindowOptions,
+    div, point, prelude::*, px, rgb, size, App, Bounds, ClipboardItem, Context, FocusHandle,
+    FontWeight, KeyDownEvent, PathPromptOptions, SharedString, TitlebarOptions, Window,
+    WindowBounds, WindowOptions,
 };
 use gph_core::index::IndexedNote;
 use gph_core::{Index, NoteLinks, SearchHit, TagCount, Vault};
@@ -1375,16 +1375,73 @@ impl Render for GrapheneApp {
         let md_text = self.buffer.to_markdown();
         let word_count = md_text.split_whitespace().count();
         let char_count = md_text.chars().count();
+        let vault_name = self
+            .vault
+            .root()
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Vault")
+            .to_string();
+        let title_label = match &self.active_path {
+            Some(p) => format!("{vault_name}  /  {p}"),
+            None => vault_name,
+        };
 
         div()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .flex()
-            .flex_row()
+            .flex_col()
             .size_full()
             .bg(rgb(pal.bg))
             .text_color(rgb(pal.text))
             .text_size(px(self.font_size))
+            // Custom integrated titlebar (replaces default OS banner)
+            .child(
+                div()
+                    .h(px(32.))
+                    .w_full()
+                    .bg(rgb(ribbon_bg))
+                    .border_b_1()
+                    .border_color(rgb(pal.border))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .pl(px(76.))
+                    .pr_3()
+                    .gap_2()
+                    .text_xs()
+                    .child(
+                        div()
+                            .w(px(16.))
+                            .h(px(16.))
+                            .rounded_sm()
+                            .bg(rgb(pal.accent))
+                            .text_color(rgb(0xffffff))
+                            .font_weight(FontWeight::BOLD)
+                            .text_xs()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child("G"),
+                    )
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal.text))
+                            .child("Graphene"),
+                    )
+                    .child(div().text_color(rgb(pal.muted)).child("·"))
+                    .child(div().text_color(rgb(pal.muted)).child(SharedString::from(title_label))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_row()
             // Slim Obsidian-style activity ribbon
             .child(
                 div()
@@ -2047,6 +2104,7 @@ impl Render for GrapheneApp {
                             })),
                     ),
             ))
+            )
     }
 }
 
@@ -2153,8 +2211,9 @@ fn main() -> anyhow::Result<()> {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(820.), px(540.))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("Graphene")),
-                    ..Default::default()
+                    title: None,
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(12.), px(10.))),
                 }),
                 ..Default::default()
             },
