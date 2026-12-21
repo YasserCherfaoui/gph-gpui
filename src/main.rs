@@ -32,12 +32,56 @@ const QUOTE_COLOR: u32 = 0x94a3b8;
 const CODE_BG: u32 = 0x131722;
 const WARN: u32 = 0xf59e0b;
 
+#[derive(Debug, Clone, Copy)]
+struct Palette {
+    bg: u32,
+    bg_elev: u32,
+    bg_active: u32,
+    border: u32,
+    text: u32,
+    muted: u32,
+    accent: u32,
+}
+
+impl Palette {
+    fn dark() -> Self {
+        Self {
+            bg: BG,
+            bg_elev: BG_ELEV,
+            bg_active: BG_ACTIVE,
+            border: BORDER,
+            text: TEXT,
+            muted: MUTED,
+            accent: ACCENT,
+        }
+    }
+
+    fn light() -> Self {
+        Self {
+            bg: 0xffffff,
+            bg_elev: 0xf4f6fa,
+            bg_active: 0xdbeafe,
+            border: 0xd5dce8,
+            text: 0x1b2230,
+            muted: 0x5c667a,
+            accent: 0x2563eb,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FocusArea {
     Editor,
     Search,
     NewNote,
     RenameNote,
+    QuickSwitcher,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SortMode {
+    Alpha,
+    Recent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +107,11 @@ struct GrapheneApp {
     search_selected: usize,
     new_note_title: String,
     rename_input: String,
+    switcher_query: String,
+    switcher_selected: usize,
+    sort_mode: SortMode,
+    dark_mode: bool,
+    font_size: f32,
     confirm_delete: bool,
     ac_selected: usize,
     last_edit_at: Option<Instant>,
@@ -120,6 +169,11 @@ impl GrapheneApp {
             search_selected: 0,
             new_note_title: String::new(),
             rename_input: String::new(),
+            switcher_query: String::new(),
+            switcher_selected: 0,
+            sort_mode: SortMode::Alpha,
+            dark_mode: true,
+            font_size: 14.0,
             confirm_delete: false,
             ac_selected: 0,
             last_edit_at: None,
@@ -457,6 +511,22 @@ impl GrapheneApp {
         }
     }
 
+    fn switcher_results(&self) -> Vec<IndexedNote> {
+        let q = self.switcher_query.trim().to_lowercase();
+        let mut list = self.notes.clone();
+        list.sort_by(|a, b| b.modified_unix.cmp(&a.modified_unix));
+        if q.is_empty() {
+            list.truncate(12);
+            return list;
+        }
+        list.into_iter()
+            .filter(|n| {
+                n.path.to_lowercase().contains(&q) || n.title.to_lowercase().contains(&q)
+            })
+            .take(12)
+            .collect()
+    }
+
     fn grouped_notes(&self) -> BTreeMap<String, Vec<IndexedNote>> {
         let mut groups: BTreeMap<String, Vec<IndexedNote>> = BTreeMap::new();
         for note in &self.notes {
@@ -465,6 +535,11 @@ impl GrapheneApp {
                 None => "/".to_string(),
             };
             groups.entry(folder).or_default().push(note.clone());
+        }
+        if self.sort_mode == SortMode::Recent {
+            for items in groups.values_mut() {
+                items.sort_by(|a, b| b.modified_unix.cmp(&a.modified_unix));
+            }
         }
         groups
     }
@@ -513,6 +588,28 @@ impl GrapheneApp {
                 }
                 "k" => {
                     self.focus_area = FocusArea::Search;
+                    cx.notify();
+                    return;
+                }
+                "o" | "p" => {
+                    self.switcher_query.clear();
+                    self.switcher_selected = 0;
+                    self.focus_area = FocusArea::QuickSwitcher;
+                    cx.notify();
+                    return;
+                }
+                "=" | "+" => {
+                    self.font_size = (self.font_size + 1.0).min(24.0);
+                    cx.notify();
+                    return;
+                }
+                "-" => {
+                    self.font_size = (self.font_size - 1.0).max(11.0);
+                    cx.notify();
+                    return;
+                }
+                "0" => {
+                    self.font_size = 14.0;
                     cx.notify();
                     return;
                 }
@@ -633,6 +730,39 @@ impl GrapheneApp {
                     }
                 }
             },
+            FocusArea::QuickSwitcher => {
+                let hits = self.switcher_results();
+                match ks.key.as_str() {
+                    "escape" => self.focus_area = FocusArea::Editor,
+                    "backspace" => {
+                        self.switcher_query.pop();
+                        self.switcher_selected = 0;
+                    }
+                    "down" => {
+                        if !hits.is_empty() {
+                            self.switcher_selected =
+                                (self.switcher_selected + 1).min(hits.len() - 1);
+                        }
+                    }
+                    "up" => {
+                        self.switcher_selected = self.switcher_selected.saturating_sub(1);
+                    }
+                    "enter" => {
+                        if let Some(target) = hits.get(self.switcher_selected).map(|n| n.path.clone())
+                        {
+                            self.open_note(&target);
+                        } else {
+                            self.focus_area = FocusArea::Editor;
+                        }
+                    }
+                    _ => {
+                        if let Some(ch) = ks.key_char.as_deref() {
+                            self.switcher_query.push_str(ch);
+                            self.switcher_selected = 0;
+                        }
+                    }
+                }
+            }
             FocusArea::Editor => {
                 if self.view_mode == ViewMode::Preview {
                     return;
@@ -1015,10 +1145,24 @@ fn line_tint(line: &str) -> u32 {
 
 impl Render for GrapheneApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = if self.dark_mode {
+            Palette::dark()
+        } else {
+            Palette::light()
+        };
         let active_path = self.active_path.clone();
         let search_focused = self.focus_area == FocusArea::Search;
         let new_note_focused = self.focus_area == FocusArea::NewNote;
         let rename_focused = self.focus_area == FocusArea::RenameNote;
+        let switcher_focused = self.focus_area == FocusArea::QuickSwitcher;
+        let switcher_hits = if switcher_focused {
+            self.switcher_results()
+        } else {
+            Vec::new()
+        };
+        let parsed_fm = active_path
+            .as_deref()
+            .and_then(|p| gph_core::parse_note(p, &self.buffer.to_markdown()).frontmatter);
         let grouped = self.grouped_notes();
         let has_query = !self.search_query.trim().is_empty();
 
@@ -1044,17 +1188,17 @@ impl Render for GrapheneApp {
             .flex()
             .flex_row()
             .size_full()
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
-            .text_sm()
+            .bg(rgb(pal.bg))
+            .text_color(rgb(pal.text))
+            .text_size(px(self.font_size))
             // Left sidebar
             .child(
                 div()
                     .w(px(270.))
                     .h_full()
-                    .bg(rgb(BG_ELEV))
+                    .bg(rgb(pal.bg_elev))
                     .border_r_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(pal.border))
                     .flex()
                     .flex_col()
                     .p_3()
@@ -1067,14 +1211,30 @@ impl Render for GrapheneApp {
                             .child(div().font_weight(FontWeight::BOLD).child("Graphene"))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(rgb(MUTED))
-                                    .border_1()
-                                    .border_color(rgb(BORDER))
-                                    .rounded_sm()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .child("gpui"),
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        action_btn(
+                                            "btn-theme",
+                                            if self.dark_mode { "Light" } else { "Dark" },
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.dark_mode = !this.dark_mode;
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(pal.muted))
+                                            .border_1()
+                                            .border_color(rgb(pal.border))
+                                            .rounded_sm()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .child("gpui"),
+                                    ),
                             ),
                     )
                     .child(
@@ -1150,10 +1310,71 @@ impl Render for GrapheneApp {
                                 .px_2p5()
                                 .py_1p5()
                                 .rounded_md()
-                                .bg(rgb(BG))
+                                .bg(rgb(pal.bg))
                                 .border_1()
                                 .border_color(rgb(WARN))
                                 .child(SharedString::from(format!("Rename: {}", self.rename_input))),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child(mode_btn("s-alpha", "A–Z", self.sort_mode == SortMode::Alpha).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.sort_mode = SortMode::Alpha;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(mode_btn("s-recent", "Recent", self.sort_mode == SortMode::Recent).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.sort_mode = SortMode::Recent;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(action_btn("btn-quick", "⌘O").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.switcher_query.clear();
+                                    this.switcher_selected = 0;
+                                    this.focus_area = FocusArea::QuickSwitcher;
+                                    cx.notify();
+                                },
+                            ))),
+                    )
+                    .when(switcher_focused, |el| {
+                        el.child(
+                            div()
+                                .p_2()
+                                .rounded_md()
+                                .bg(rgb(pal.bg))
+                                .border_1()
+                                .border_color(rgb(pal.accent))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(SharedString::from(if self.switcher_query.is_empty() {
+                                    "Quick Switcher (type, Enter)...".to_string()
+                                } else {
+                                    format!("Jump: {}", self.switcher_query)
+                                }))
+                                .children(switcher_hits.into_iter().enumerate().map(|(i, n)| {
+                                    let is_sel = i == self.switcher_selected;
+                                    let open_p = n.path.clone();
+                                    div()
+                                        .id(("sw", i))
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .text_xs()
+                                        .bg(rgb(if is_sel { pal.bg_active } else { pal.bg }))
+                                        .text_color(rgb(if is_sel { pal.accent } else { pal.text }))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_note(&open_p);
+                                            cx.notify();
+                                        }))
+                                        .child(SharedString::from(n.path))
+                                })),
                         )
                     })
                     .child(
@@ -1405,6 +1626,28 @@ impl Render for GrapheneApp {
                                     ),
                             ),
                     )
+                    .when_some(parsed_fm, |el, fm| {
+                        el.when(fm.title.is_some() || !fm.tags.is_empty(), |bar| {
+                            let mut parts = Vec::new();
+                            if let Some(t) = fm.title {
+                                parts.push(format!("title: {t}"));
+                            }
+                            if !fm.tags.is_empty() {
+                                parts.push(format!("tags: {}", fm.tags.join(", ")));
+                            }
+                            bar.child(
+                                div()
+                                    .px_4()
+                                    .py_1()
+                                    .bg(rgb(pal.bg_elev))
+                                    .border_b_1()
+                                    .border_color(rgb(pal.border))
+                                    .text_xs()
+                                    .text_color(rgb(pal.muted))
+                                    .child(SharedString::from(parts.join("   |   "))),
+                            )
+                        })
+                    })
                     .child(
                         div()
                             .flex_1()
