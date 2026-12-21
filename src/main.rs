@@ -18,8 +18,8 @@ use gpui::{
 };
 use gph_core::index::IndexedNote;
 use gph_core::{
-    linkify_mention, parse_hex_color, Index, MentionHit, NoteLinks, SearchHit, TagCount,
-    ThemeConfig, ThemeMode, Vault,
+    build_tag_tree, extract_headings, linkify_mention, parse_hex_color, Bookmarks, Index,
+    MentionHit, NoteLinks, SearchHit, TagCount, ThemeConfig, ThemeMode, Vault,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use preview::{parse_preview_blocks, InlineSpan, PreviewBlock};
@@ -234,6 +234,7 @@ struct GrapheneApp {
     watch_rx: Receiver<()>,
     notes: Vec<IndexedNote>,
     tags: Vec<TagCount>,
+    bookmarks: Bookmarks,
     collapsed_folders: HashSet<String>,
     active_path: Option<String>,
     buffer: EditorBuffer,
@@ -299,6 +300,7 @@ impl GrapheneApp {
         let notes = index.list_notes().unwrap_or_default();
         let tags = index.list_tags().unwrap_or_default();
         let theme_config = ThemeConfig::load_for_vault(vault.root());
+        let bookmarks = Bookmarks::load_for_vault(vault.root());
         let dark_mode = theme_config.mode == ThemeMode::Dark;
         let font_size = theme_config.typography.font_size.clamp(11.0, 24.0);
         let (watcher, watch_rx) = spawn_vault_watcher(vault.root());
@@ -309,6 +311,7 @@ impl GrapheneApp {
             watch_rx,
             notes,
             tags,
+            bookmarks,
             collapsed_folders: HashSet::new(),
             active_path: None,
             buffer: EditorBuffer::default(),
@@ -509,6 +512,7 @@ impl GrapheneApp {
         self.vault = vault;
         self.index = index;
         self.theme_config = ThemeConfig::load_for_vault(self.vault.root());
+        self.bookmarks = Bookmarks::load_for_vault(self.vault.root());
         self.dark_mode = self.theme_config.mode == ThemeMode::Dark;
         self.font_size = self.theme_config.typography.font_size.clamp(11.0, 24.0);
         self.collapsed_folders.clear();
@@ -1978,21 +1982,6 @@ fn render_inline_spans(
         .collect()
 }
 
-fn line_tint(line: &str) -> u32 {
-    let t = line.trim_start();
-    if t.starts_with('#') {
-        ACCENT
-    } else if t.starts_with('>') {
-        QUOTE_COLOR
-    } else if t.starts_with("```") {
-        TAG_COLOR
-    } else if t.contains("[[") && t.contains("]]") {
-        0x93c5fd
-    } else {
-        TEXT
-    }
-}
-
 impl Render for GrapheneApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = Palette::from_config(&self.theme_config);
@@ -2493,7 +2482,56 @@ impl Render for GrapheneApp {
                                 }
                                 el.children(items)
                             })
+                            .when(!self.bookmarks.notes.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .mt_3()
+                                        .child(SharedString::from(format!(
+                                            "BOOKMARKS ({})",
+                                            self.bookmarks.notes.len()
+                                        ))),
+                                )
+                                .children(self.bookmarks.notes.clone().into_iter().enumerate().map(
+                                    |(bi, bp)| {
+                                        let open_p = bp.clone();
+                                        let label = Path::new(&bp)
+                                            .file_stem()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or(&bp)
+                                            .to_string();
+                                        div()
+                                            .id(("bm-note", bi))
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .text_xs()
+                                            .text_color(rgb(pal.text))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(pal.bg_hover)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.open_note(&open_p);
+                                                cx.notify();
+                                            }))
+                                            .child(SharedString::from(format!("★ {label}")))
+                                    },
+                                ))
+                            })
                             .when(!self.tags.is_empty(), |el| {
+                                let tag_tree = build_tag_tree(&self.tags);
+                                let mut flat_tags: Vec<(usize, String, String, usize)> = Vec::new();
+                                fn flatten_tags(
+                                    nodes: &[gph_core::TagTreeNode],
+                                    depth: usize,
+                                    out: &mut Vec<(usize, String, String, usize)>,
+                                ) {
+                                    for n in nodes {
+                                        out.push((depth, n.name.clone(), n.full_path.clone(), n.count));
+                                        flatten_tags(&n.children, depth + 1, out);
+                                    }
+                                }
+                                flatten_tags(&tag_tree, 0, &mut flat_tags);
                                 el.child(
                                     div()
                                         .text_xs()
@@ -2504,31 +2542,37 @@ impl Render for GrapheneApp {
                                             self.tags.len()
                                         ))),
                                 )
-                                .child(div().flex().flex_wrap().gap_1().children(
-                                    self.tags.iter().take(24).enumerate().map(|(i, t)| {
-                                        let tag_query = t.tag.clone();
-                                        div()
-                                            .id(("tag", i))
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_full()
-                                            .border_1()
-                                            .border_color(rgb(0x3a3358))
-                                            .text_xs()
-                                            .text_color(rgb(TAG_COLOR))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(rgb(BG_HOVER)))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.search_query = tag_query.clone();
-                                                this.focus_area = FocusArea::Search;
-                                                this.update_search();
-                                                cx.notify();
-                                            }))
-                                            .child(SharedString::from(format!(
-                                                "#{} {}",
-                                                t.tag, t.count
-                                            )))
-                                    }),
+                                .child(div().flex().flex_col().gap_0p5().children(
+                                    flat_tags.into_iter().take(40).enumerate().map(
+                                        |(i, (depth, name, full_path, count))| {
+                                            let tag_query = full_path;
+                                            div()
+                                                .id(("tag", i))
+                                                .pl(px(6.0 + depth as f32 * 12.0))
+                                                .pr_2()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .text_xs()
+                                                .flex()
+                                                .flex_row()
+                                                .justify_between()
+                                                .text_color(rgb(TAG_COLOR))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(rgb(BG_HOVER)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.search_query = tag_query.clone();
+                                                    this.focus_area = FocusArea::Search;
+                                                    this.update_search();
+                                                    cx.notify();
+                                                }))
+                                                .child(SharedString::from(format!("#{name}")))
+                                                .child(
+                                                    div()
+                                                        .text_color(rgb(MUTED))
+                                                        .child(SharedString::from(format!("{count}"))),
+                                                )
+                                        },
+                                    ),
                                 ))
                             }),
                     ),
@@ -2560,6 +2604,37 @@ impl Render for GrapheneApp {
                                     .child(SharedString::from(note_header))
                                     .when(self.buffer.dirty, |el| {
                                         el.child(div().text_color(rgb(WARN)).text_xs().child("●"))
+                                    })
+                                    .when_some(self.active_path.clone(), |el, ap| {
+                                        let pinned = self.bookmarks.is_note_pinned(&ap);
+                                        el.child(
+                                            div()
+                                                .id("toggle-bookmark")
+                                                .px_1()
+                                                .rounded_sm()
+                                                .text_xs()
+                                                .text_color(rgb(if pinned {
+                                                    0xfbbf24
+                                                } else {
+                                                    pal.muted
+                                                }))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(rgb(pal.bg_hover)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let now_pinned =
+                                                        this.bookmarks.toggle_note(&ap);
+                                                    let _ = this
+                                                        .bookmarks
+                                                        .save_for_vault(this.vault.root());
+                                                    this.status = if now_pinned {
+                                                        format!("Pinned {ap}")
+                                                    } else {
+                                                        format!("Unpinned {ap}")
+                                                    };
+                                                    cx.notify();
+                                                }))
+                                                .child(if pinned { "★" } else { "☆" }),
+                                        )
                                     }),
                             )
                             .child(
@@ -2857,7 +2932,56 @@ impl Render for GrapheneApp {
                                                 .child(SharedString::from(m.snippet)),
                                         )
                                 },
-                            )),
+                            ))
+                            .child({
+                                let headings = extract_headings(&self.buffer.to_markdown());
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .mt_3()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(MUTED))
+                                            .child(SharedString::from(format!(
+                                                "OUTLINE ({})",
+                                                headings.len()
+                                            ))),
+                                    )
+                                    .when(headings.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0x5b6274))
+                                                .child("No headings"),
+                                        )
+                                    })
+                                    .children(headings.into_iter().enumerate().map(|(hi, h)| {
+                                        let target_row = h.line.saturating_sub(1);
+                                        let indent = (h.level.saturating_sub(1)) as f32 * 10.0;
+                                        div()
+                                            .id(("outline-h", hi))
+                                            .pl(px(4.0 + indent))
+                                            .pr_2()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .text_xs()
+                                            .text_color(rgb(if h.level <= 2 {
+                                                pal.text
+                                            } else {
+                                                pal.muted
+                                            }))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(pal.bg_hover)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.focus_area = FocusArea::Editor;
+                                                this.buffer.set_cursor(target_row, 0, false);
+                                                cx.notify();
+                                            }))
+                                            .child(SharedString::from(h.text))
+                                    }))
+                            }),
                     ),
             ))
             )
@@ -3105,8 +3229,8 @@ impl GrapheneApp {
                             .items_center()
                             .justify_center()
                             .cursor_grab()
-                            .on_scroll_wheel(cx.listener(
-                                |this, ev: &gpui::ScrollWheelEvent, _, cx| {
+                            .on_scroll(cx.listener(
+                                |this, ev: &gpui::ScrollEvent, _, cx| {
                                     if let Some(m) = this.mermaid_modal.as_mut() {
                                         let delta = ev.delta.pixel_delta(px(24.0));
                                         let dy = f32::from(delta.y);

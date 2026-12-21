@@ -625,6 +625,7 @@ impl EditorBuffer {
     }
 
     /// Split `row` into `(before, selected, after)` slices for exact selection rendering.
+    #[cfg(test)]
     pub fn split_row_selection(&self, row: usize) -> (&str, &str, &str) {
         let line = self.lines[row].as_str();
         let Some((start, end)) = self.selection() else {
