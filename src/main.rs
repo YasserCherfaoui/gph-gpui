@@ -180,6 +180,7 @@ enum FocusArea {
     RenameNote,
     QuickSwitcher,
     SettingsColor(ColorToken),
+    SettingsPresetName,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,6 +218,7 @@ struct GrapheneApp {
     theme_config: ThemeConfig,
     show_settings: bool,
     settings_color_input: String,
+    new_preset_name: String,
     dark_mode: bool,
     show_left: bool,
     show_right: bool,
@@ -287,6 +289,7 @@ impl GrapheneApp {
             theme_config,
             show_settings: false,
             settings_color_input: String::new(),
+            new_preset_name: String::new(),
             dark_mode,
             show_left: true,
             show_right: true,
@@ -344,7 +347,7 @@ impl GrapheneApp {
     }
 
     fn apply_theme_preset(&mut self, preset: &str) {
-        match ThemeConfig::from_preset(preset) {
+        match ThemeConfig::load_preset(self.vault.root(), preset) {
             Ok(cfg) => {
                 self.dark_mode = cfg.mode == ThemeMode::Dark;
                 self.font_size = cfg.typography.font_size.clamp(11.0, 24.0);
@@ -356,6 +359,28 @@ impl GrapheneApp {
                 self.theme_config = cfg;
             }
             Err(err) => self.status = format!("Theme error: {err}"),
+        }
+    }
+
+    fn save_new_preset(&mut self) {
+        let name = self.new_preset_name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        self.theme_config.mode = if self.dark_mode {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        self.theme_config.typography.font_size = self.font_size;
+        match self.theme_config.save_as_preset(self.vault.root(), &name) {
+            Ok(path) => {
+                self.theme_config.name = name.clone();
+                self.new_preset_name.clear();
+                self.focus_area = FocusArea::Editor;
+                self.status = format!("Saved preset '{name}' to {}", path.display());
+            }
+            Err(err) => self.status = format!("Preset save error: {err}"),
         }
     }
 
@@ -903,6 +928,18 @@ impl GrapheneApp {
                 _ => {
                     if let Some(ch) = ks.key_char.as_deref() {
                         self.rename_input.push_str(ch);
+                    }
+                }
+            },
+            FocusArea::SettingsPresetName => match ks.key.as_str() {
+                "escape" => self.focus_area = FocusArea::Editor,
+                "backspace" => {
+                    self.new_preset_name.pop();
+                }
+                "enter" => self.save_new_preset(),
+                _ => {
+                    if let Some(ch) = ks.key_char.as_deref() {
+                        self.new_preset_name.push_str(ch);
                     }
                 }
             },
@@ -2307,39 +2344,50 @@ impl Render for GrapheneApp {
 impl GrapheneApp {
     fn render_settings_modal(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let active_pal = self.theme_config.active_palette();
-        let presets = ["obsidian", "paper", "nord", "catppuccin"];
+        let presets = ThemeConfig::list_all_presets(self.vault.root());
         let mode_label = match self.theme_config.mode {
             ThemeMode::Dark => "dark",
             ThemeMode::Light => "light",
         };
         let line_height = self.theme_config.typography.line_height;
+        let border_radius = self.theme_config.typography.border_radius;
+        let preset_focused = self.focus_area == FocusArea::SettingsPresetName;
 
+        // Outer overlay container: backdrop is a SIBLING behind the modal card
+        // so clicking inside the card can never bubble to close the modal.
         div()
-            .id("settings-backdrop")
+            .id("settings-overlay")
             .absolute()
             .inset_0()
-            .bg(gpui::rgba(0x000000aa))
             .flex()
             .items_center()
             .justify_center()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.show_settings = false;
-                this.focus_area = FocusArea::Editor;
-                cx.notify();
-            }))
+            .child(
+                div()
+                    .id("settings-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .bg(gpui::rgba(0x000000aa))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_settings = false;
+                        this.focus_area = FocusArea::Editor;
+                        cx.notify();
+                    })),
+            )
             .child(
                 div()
                     .id("settings-modal-card")
-                    .w(px(620.))
-                    .max_h(px(620.))
-                    .rounded_xl()
+                    .relative()
+                    .w(px(640.))
+                    .max_h(px(660.))
+                    .rounded(px(border_radius))
                     .bg(rgb(pal.bg_elev))
                     .border_1()
                     .border_color(rgb(pal.border))
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .on_click(|_, _, _| {})
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     // Header
                     .child(
                         div()
@@ -2364,7 +2412,7 @@ impl GrapheneApp {
                                         div()
                                             .text_xs()
                                             .text_color(rgb(pal.muted))
-                                            .child("Stored at .gph/theme.toml (also supports .gph/theme.json)"),
+                                            .child("Stored at .gph/theme.toml · Custom presets in .gph/themes/"),
                                     ),
                             )
                             .child(
@@ -2394,7 +2442,7 @@ impl GrapheneApp {
                             .flex()
                             .flex_col()
                             .gap_4()
-                            // Presets
+                            // Presets + Save as New Preset
                             .child(
                                 div()
                                     .flex()
@@ -2410,12 +2458,18 @@ impl GrapheneApp {
                                     .child(
                                         div().flex().flex_wrap().gap_2().children(
                                             presets.into_iter().enumerate().map(|(i, p)| {
-                                                let active = self
+                                                let slug = self
                                                     .theme_config
                                                     .name
                                                     .to_lowercase()
-                                                    .contains(p);
-                                                let name = p;
+                                                    .replace(' ', "-");
+                                                let active = slug == p.to_lowercase()
+                                                    || self
+                                                        .theme_config
+                                                        .name
+                                                        .to_lowercase()
+                                                        .contains(&p.to_lowercase());
+                                                let load_name = p.clone();
                                                 div()
                                                     .id(("st-preset", i))
                                                     .px_3()
@@ -2441,12 +2495,64 @@ impl GrapheneApp {
                                                     .cursor_pointer()
                                                     .hover(|s| s.border_color(rgb(pal.accent)))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.apply_theme_preset(name);
+                                                        this.apply_theme_preset(&load_name);
                                                         cx.notify();
                                                     }))
-                                                    .child(name)
+                                                    .child(SharedString::from(p))
                                             }),
                                         ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap_2()
+                                            .mt_1()
+                                            .child(
+                                                div()
+                                                    .id("st-new-preset-input")
+                                                    .flex_1()
+                                                    .px_2p5()
+                                                    .py_1()
+                                                    .rounded_md()
+                                                    .bg(rgb(pal.bg))
+                                                    .border_1()
+                                                    .border_color(rgb(if preset_focused {
+                                                        pal.accent
+                                                    } else {
+                                                        pal.border
+                                                    }))
+                                                    .text_xs()
+                                                    .text_color(rgb(if self
+                                                        .new_preset_name
+                                                        .is_empty()
+                                                    {
+                                                        pal.muted
+                                                    } else {
+                                                        pal.text
+                                                    }))
+                                                    .cursor_text()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.focus_area =
+                                                            FocusArea::SettingsPresetName;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(SharedString::from(if self
+                                                        .new_preset_name
+                                                        .is_empty()
+                                                    {
+                                                        "New preset name (click to type)..."
+                                                            .to_string()
+                                                    } else {
+                                                        self.new_preset_name.clone()
+                                                    })),
+                                            )
+                                            .child(action_btn("st-save-preset", "Save as Preset").on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.save_new_preset();
+                                                    cx.notify();
+                                                }),
+                                            )),
                                     ),
                             )
                             // Mode
@@ -2592,7 +2698,7 @@ impl GrapheneApp {
                                             )),
                                     ),
                             )
-                            // Typography
+                            // Typography & Geometry
                             .child(
                                 div()
                                     .flex()
@@ -2603,12 +2709,12 @@ impl GrapheneApp {
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(pal.muted))
-                                            .child("TYPOGRAPHY"),
+                                            .child("TYPOGRAPHY & GEOMETRY"),
                                     )
                                     .child(
                                         div()
                                             .flex()
-                                            .flex_row()
+                                            .flex_wrap()
                                             .gap_4()
                                             .child(
                                                 div()
@@ -2682,7 +2788,101 @@ impl GrapheneApp {
                                                             cx.notify();
                                                         }),
                                                     )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(rgb(pal.muted))
+                                                            .child(SharedString::from(format!(
+                                                                "Radius: {border_radius:.0}px"
+                                                            ))),
+                                                    )
+                                                    .child(action_btn("st-rdec", "-").on_click(
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.theme_config
+                                                                .typography
+                                                                .border_radius =
+                                                                (this.theme_config
+                                                                    .typography
+                                                                    .border_radius
+                                                                    - 1.0)
+                                                                    .max(0.0);
+                                                            cx.notify();
+                                                        }),
+                                                    ))
+                                                    .child(action_btn("st-rinc", "+").on_click(
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.theme_config
+                                                                .typography
+                                                                .border_radius =
+                                                                (this.theme_config
+                                                                    .typography
+                                                                    .border_radius
+                                                                    + 1.0)
+                                                                    .min(18.0);
+                                                            cx.notify();
+                                                        }),
+                                                    )),
                                             ),
+                                    )
+                                    .child(
+                                        div().flex().flex_wrap().gap_2().items_center().child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(pal.muted))
+                                                .child("Mono font:"),
+                                        )
+                                        .children(
+                                            ["Menlo", "SF Mono", "JetBrains Mono", "Courier"]
+                                                .into_iter()
+                                                .enumerate()
+                                                .map(|(i, f)| {
+                                                    let active = self
+                                                        .theme_config
+                                                        .typography
+                                                        .font_mono
+                                                        .contains(f);
+                                                    let font_name = f;
+                                                    div()
+                                                        .id(("st-font", i))
+                                                        .px_2()
+                                                        .py_0p5()
+                                                        .rounded_md()
+                                                        .text_xs()
+                                                        .bg(rgb(if active {
+                                                            pal.bg_active
+                                                        } else {
+                                                            pal.bg
+                                                        }))
+                                                        .border_1()
+                                                        .border_color(rgb(if active {
+                                                            pal.accent
+                                                        } else {
+                                                            pal.border
+                                                        }))
+                                                        .text_color(rgb(if active {
+                                                            pal.accent_bright
+                                                        } else {
+                                                            pal.text
+                                                        }))
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.theme_config
+                                                                    .typography
+                                                                    .font_mono =
+                                                                    font_name.to_string();
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(font_name)
+                                                }),
+                                        ),
                                     ),
                             ),
                     )
