@@ -1,4 +1,5 @@
 mod editor;
+mod editor_element;
 mod preview;
 
 use std::collections::{BTreeMap, HashSet};
@@ -257,6 +258,7 @@ struct GrapheneApp {
     font_size: f32,
     confirm_delete: bool,
     is_selecting_text: bool,
+    editor_layout_cache: editor_element::EditorLayoutCache,
     ac_selected: usize,
     last_edit_at: Option<Instant>,
     view_mode: ViewMode,
@@ -331,6 +333,7 @@ impl GrapheneApp {
             font_size,
             confirm_delete: false,
             is_selecting_text: false,
+            editor_layout_cache: editor_element::EditorLayoutCache::new(),
             ac_selected: 0,
             last_edit_at: None,
             view_mode: ViewMode::Split,
@@ -535,6 +538,7 @@ impl GrapheneApp {
             Ok(raw) => {
                 self.active_path = Some(rel_path.to_string());
                 self.buffer = EditorBuffer::from_markdown(&raw);
+                self.editor_layout_cache.0.borrow_mut().clear();
                 self.links = self.index.get_links(rel_path).ok().flatten();
                 self.mentions = self
                     .index
@@ -1302,8 +1306,6 @@ impl GrapheneApp {
             .children((0..line_count).map(|row_idx| {
                 let line = &self.buffer.lines[row_idx];
                 let is_active = is_editing && row_idx == self.buffer.cursor.row;
-                let (sel_before, sel_mid, sel_after) = self.buffer.split_row_selection(row_idx);
-                let has_sel = !sel_mid.is_empty();
                 let rtl = is_rtl_line(line);
                 let line_num = format!("{:>3}", row_idx + 1);
                 let color = if line.trim_start().starts_with('#') {
@@ -1314,74 +1316,42 @@ impl GrapheneApp {
                     pal.text
                 };
 
-                let content_el = if has_sel {
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .when(rtl, |d| d.justify_end())
-                        .when(!sel_before.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .min_w_0()
-                                    .child(SharedString::from(sel_before.to_string())),
-                            )
-                        })
-                        .child(
-                            div()
-                                .min_w_0()
-                                .bg(rgb(0x2a4a82))
-                                .text_color(rgb(0xffffff))
-                                .rounded_xs()
-                                .child(SharedString::from(sel_mid.to_string())),
-                        )
-                        .when(is_active, |d| {
-                            d.child(div().w(px(2.)).h(px(16.)).flex_shrink_0().bg(rgb(ACCENT)))
-                        })
-                        .when(!sel_after.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .min_w_0()
-                                    .child(SharedString::from(sel_after.to_string())),
-                            )
-                        })
-                } else if is_active {
-                    let (before, after) = self.buffer.split_active_line();
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .when(rtl, |d| d.justify_end())
-                        .child(
-                            div()
-                                .min_w_0()
-                                .child(SharedString::from(before.to_string())),
-                        )
-                        .child(div().w(px(2.)).h(px(16.)).flex_shrink_0().bg(rgb(ACCENT)))
-                        .child(
-                            div().min_w_0().child(SharedString::from(if after.is_empty() {
-                                " ".to_string()
-                            } else {
-                                after.to_string()
-                            })),
-                        )
-                } else {
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .when(rtl, |d| d.flex().justify_end())
-                        .child(SharedString::from(if line.is_empty() {
-                            " ".to_string()
-                        } else {
-                            line.clone()
-                        }))
+                let row_selection = self.buffer.selection().and_then(|(s, e)| {
+                    if row_idx < s.row || row_idx > e.row {
+                        return None;
+                    }
+                    let sc = if row_idx == s.row { s.col } else { 0 };
+                    let ec = if row_idx == e.row {
+                        e.col
+                    } else {
+                        self.buffer.line_len(row_idx)
+                    };
+                    (ec > sc).then_some((sc, ec))
+                });
+                let cursor_col = is_active.then_some(self.buffer.cursor.col);
+                let line_height_px =
+                    px((self.font_size * self.theme_config.typography.line_height).max(18.0));
+                let mono_family = SharedString::from(
+                    if self.theme_config.typography.font_mono.trim().is_empty() {
+                        "Menlo".to_string()
+                    } else {
+                        self.theme_config.typography.font_mono.clone()
+                    },
+                );
+
+                let content_el = editor_element::EditorLineElement {
+                    row: row_idx,
+                    text: line.clone(),
+                    font_family: mono_family,
+                    font_size: px(self.font_size),
+                    line_height: line_height_px,
+                    text_color: color,
+                    selection_color: 0x2a4a82,
+                    cursor_color: pal.accent,
+                    selection: row_selection,
+                    cursor_col,
+                    rtl,
+                    cache: self.editor_layout_cache.clone(),
                 };
 
                 div()
@@ -1405,7 +1375,10 @@ impl GrapheneApp {
                         cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                             this.focus_area = FocusArea::Editor;
                             this.is_selecting_text = true;
-                            let col = this.editor_col_from_x(f32::from(ev.position.x));
+                            let col = this
+                                .editor_layout_cache
+                                .col_for_position(row_idx, ev.position)
+                                .unwrap_or_else(|| this.editor_col_from_x(f32::from(ev.position.x)));
                             if ev.click_count >= 3 {
                                 this.buffer.select_line(row_idx);
                             } else if ev.click_count == 2 {
@@ -1420,7 +1393,10 @@ impl GrapheneApp {
                         if this.is_selecting_text
                             && ev.pressed_button == Some(gpui::MouseButton::Left)
                         {
-                            let col = this.editor_col_from_x(f32::from(ev.position.x));
+                            let col = this
+                                .editor_layout_cache
+                                .col_for_position(row_idx, ev.position)
+                                .unwrap_or_else(|| this.editor_col_from_x(f32::from(ev.position.x)));
                             this.buffer.set_cursor(row_idx, col, true);
                             cx.notify();
                         }
@@ -1433,7 +1409,7 @@ impl GrapheneApp {
                             .text_color(if is_active { rgb(ACCENT) } else { rgb(0x4b5263) })
                             .child(SharedString::from(line_num)),
                     )
-                    .child(content_el.text_color(rgb(color)))
+                    .child(div().flex_1().min_w_0().child(content_el))
             }))
     }
 
