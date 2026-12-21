@@ -1458,6 +1458,9 @@ impl GrapheneApp {
                 PreviewBlock::Heading { level, text } => {
                     let rtl = is_rtl_line(&text);
                     let el = div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(if level <= 2 { pal.text } else { pal.accent }))
                         .when(rtl, |d| d.flex().justify_end())
@@ -1473,6 +1476,8 @@ impl GrapheneApp {
                     let plain = preview::spans_to_plain(&spans);
                     let rtl = is_rtl_line(&plain);
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_wrap()
                         .items_center()
@@ -1926,25 +1931,40 @@ fn render_inline_spans(
         .enumerate()
         .map(|(si, span)| match span {
             InlineSpan::Plain(t) => div()
+                .min_w_0()
+                .max_w_full()
+                .whitespace_normal()
                 .text_color(rgb(TEXT))
                 .child(SharedString::from(t))
                 .into_any_element(),
             InlineSpan::Bold(t) => div()
+                .min_w_0()
+                .max_w_full()
+                .whitespace_normal()
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(TEXT))
                 .child(SharedString::from(t))
                 .into_any_element(),
             InlineSpan::Italic(t) => div()
+                .min_w_0()
+                .max_w_full()
+                .whitespace_normal()
                 .italic()
                 .text_color(rgb(TEXT))
                 .child(SharedString::from(t))
                 .into_any_element(),
             InlineSpan::Strike(t) => div()
+                .min_w_0()
+                .max_w_full()
+                .whitespace_normal()
                 .line_through()
                 .text_color(rgb(MUTED))
                 .child(SharedString::from(t))
                 .into_any_element(),
             InlineSpan::Code(t) => div()
+                .min_w_0()
+                .max_w_full()
+                .whitespace_normal()
                 .px_1()
                 .rounded_sm()
                 .bg(rgb(CODE_BG))
