@@ -20,17 +20,17 @@ use gph_core::{Index, NoteLinks, SearchHit, TagCount, Vault};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use preview::{parse_preview_blocks, InlineSpan, PreviewBlock};
 
-const BG: u32 = 0x0f1117;
-const BG_ELEV: u32 = 0x161922;
-const BG_HOVER: u32 = 0x202636;
-const BG_ACTIVE: u32 = 0x1e2c46;
-const BORDER: u32 = 0x262c3a;
-const TEXT: u32 = 0xe6e9f2;
-const MUTED: u32 = 0x8b93a7;
-const ACCENT: u32 = 0x6ea8fe;
+const BG: u32 = 0x1e1e22;
+const BG_ELEV: u32 = 0x18181b;
+const BG_HOVER: u32 = 0x27272d;
+const BG_ACTIVE: u32 = 0x2e2545;
+const BORDER: u32 = 0x2c2c34;
+const TEXT: u32 = 0xe8e8ee;
+const MUTED: u32 = 0x8e8e9e;
+const ACCENT: u32 = 0x8b5cf6;
 const TAG_COLOR: u32 = 0xa78bfa;
-const QUOTE_COLOR: u32 = 0x94a3b8;
-const CODE_BG: u32 = 0x131722;
+const QUOTE_COLOR: u32 = 0x9ca3af;
+const CODE_BG: u32 = 0x141417;
 const WARN: u32 = 0xf59e0b;
 
 #[derive(Debug, Clone, Copy)]
@@ -60,12 +60,12 @@ impl Palette {
     fn light() -> Self {
         Self {
             bg: 0xffffff,
-            bg_elev: 0xf4f6fa,
-            bg_active: 0xdbeafe,
-            border: 0xd5dce8,
-            text: 0x1b2230,
-            muted: 0x5c667a,
-            accent: 0x2563eb,
+            bg_elev: 0xf5f5f7,
+            bg_active: 0xede9fe,
+            border: 0xdcdce4,
+            text: 0x1c1c24,
+            muted: 0x626273,
+            accent: 0x6d28d9,
         }
     }
 }
@@ -112,6 +112,8 @@ struct GrapheneApp {
     switcher_selected: usize,
     sort_mode: SortMode,
     dark_mode: bool,
+    show_left: bool,
+    show_right: bool,
     font_size: f32,
     confirm_delete: bool,
     ac_selected: usize,
@@ -174,6 +176,8 @@ impl GrapheneApp {
             switcher_selected: 0,
             sort_mode: SortMode::Alpha,
             dark_mode: true,
+            show_left: true,
+            show_right: true,
             font_size: 14.0,
             confirm_delete: false,
             ac_selected: 0,
@@ -1005,7 +1009,8 @@ impl GrapheneApp {
                         cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                             this.focus_area = FocusArea::Editor;
                             // Estimate column from Menlo monospace advance width (~0.60 * font_size)
-                            let text_left = 270.0 + 16.0 + 8.0 + 28.0 + 12.0;
+                            let sidebar_w = if this.show_left { 250.0 } else { 0.0 };
+                            let text_left = 40.0 + sidebar_w + 16.0 + 8.0 + 28.0 + 12.0;
                             let rel_x = (f32::from(ev.position.x) - text_left).max(0.0);
                             let char_w = (this.font_size * 0.60).max(6.0);
                             let col = (rel_x / char_w).round() as usize;
@@ -1366,6 +1371,11 @@ impl Render for GrapheneApp {
             None => "No note selected".to_string(),
         };
 
+        let ribbon_bg = if self.dark_mode { 0x141417 } else { 0xececf1 };
+        let md_text = self.buffer.to_markdown();
+        let word_count = md_text.split_whitespace().count();
+        let char_count = md_text.chars().count();
+
         div()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
@@ -1375,10 +1385,106 @@ impl Render for GrapheneApp {
             .bg(rgb(pal.bg))
             .text_color(rgb(pal.text))
             .text_size(px(self.font_size))
-            // Left sidebar
+            // Slim Obsidian-style activity ribbon
             .child(
                 div()
-                    .w(px(270.))
+                    .w(px(40.))
+                    .h_full()
+                    .bg(rgb(ribbon_bg))
+                    .border_r_1()
+                    .border_color(rgb(pal.border))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .py_2()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(24.))
+                            .h(px(24.))
+                            .rounded_md()
+                            .bg(rgb(pal.accent))
+                            .text_color(rgb(0xffffff))
+                            .font_weight(FontWeight::BOLD)
+                            .text_xs()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child("G"),
+                    )
+                    .child(
+                        ribbon_btn("rb-open", "⊞", pal.muted)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.switch_vault_dialog(cx);
+                            })),
+                    )
+                    .child(
+                        ribbon_btn("rb-search", "⌕", pal.muted)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_left = true;
+                                this.focus_area = FocusArea::Search;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        ribbon_btn("rb-quick", "⌘", pal.muted)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.switcher_query.clear();
+                                this.switcher_selected = 0;
+                                this.focus_area = FocusArea::QuickSwitcher;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        ribbon_btn("rb-daily", "◷", pal.muted)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_daily_note();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        ribbon_btn("rb-new", "+", pal.muted)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.focus_area = FocusArea::NewNote;
+                                this.new_note_title.clear();
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        ribbon_btn(
+                            "rb-left",
+                            "◧",
+                            if self.show_left { pal.accent } else { pal.muted },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_left = !this.show_left;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        ribbon_btn(
+                            "rb-right",
+                            "◨",
+                            if self.show_right { pal.accent } else { pal.muted },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_right = !this.show_right;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        ribbon_btn("rb-theme", if self.dark_mode { "☀" } else { "☾" }, pal.muted)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dark_mode = !this.dark_mode;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            // Left sidebar
+            .when(self.show_left, |el| el.child(
+                div()
+                    .w(px(250.))
                     .h_full()
                     .bg(rgb(pal.bg_elev))
                     .border_r_1()
@@ -1395,30 +1501,14 @@ impl Render for GrapheneApp {
                             .child(div().font_weight(FontWeight::BOLD).child("Graphene"))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        action_btn(
-                                            "btn-theme",
-                                            if self.dark_mode { "Light" } else { "Dark" },
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.dark_mode = !this.dark_mode;
-                                            cx.notify();
-                                        })),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(pal.muted))
-                                            .border_1()
-                                            .border_color(rgb(pal.border))
-                                            .rounded_sm()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .child("gpui"),
-                                    ),
+                                    .text_xs()
+                                    .text_color(rgb(pal.muted))
+                                    .border_1()
+                                    .border_color(rgb(pal.border))
+                                    .rounded_sm()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .child("gpui"),
                             ),
                     )
                     .child(
@@ -1711,7 +1801,7 @@ impl Render for GrapheneApp {
                                 ))
                             }),
                     ),
-            )
+            ))
             // Center editor / preview pane
             .child(
                 div()
@@ -1852,16 +1942,22 @@ impl Render for GrapheneApp {
                         div()
                             .px_3()
                             .py_1()
-                            .bg(rgb(BG_ELEV))
+                            .bg(rgb(ribbon_bg))
                             .border_t_1()
-                            .border_color(rgb(BORDER))
+                            .border_color(rgb(pal.border))
+                            .flex()
+                            .items_center()
+                            .justify_between()
                             .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(SharedString::from(self.status.clone())),
+                            .text_color(rgb(pal.muted))
+                            .child(SharedString::from(self.status.clone()))
+                            .child(SharedString::from(format!(
+                                "{word_count} words · {char_count} chars"
+                            ))),
                     ),
             )
             // Right backlinks & outgoing links panel
-            .child(
+            .when(self.show_right, |el| el.child(
                 div()
                     .w(px(230.))
                     .h_full()
@@ -1950,8 +2046,23 @@ impl Render for GrapheneApp {
                                     .child(SharedString::from(format!("→ [[{}]]", o.target_raw)))
                             })),
                     ),
-            )
+            ))
     }
+}
+
+fn ribbon_btn(id: &'static str, glyph: &'static str, color: u32) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .w(px(28.))
+        .h(px(28.))
+        .rounded_md()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(rgb(color))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(BG_HOVER)))
+        .child(glyph)
 }
 
 fn action_btn(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
