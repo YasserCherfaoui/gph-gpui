@@ -11,6 +11,7 @@ dirs = "6"
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["runtime_shaders", "font-kit"] }
 gph-core = { path = "../gph/crates/gph-core" }
+notify = "7"
 pulldown-cmark = "0.12"
 rfd = "0.15"
 

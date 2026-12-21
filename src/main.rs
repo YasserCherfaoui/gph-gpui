@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver};
+use std::time::Duration;
 
 use editor::EditorBuffer;
 use gpui::{
@@ -13,6 +15,7 @@ use gpui::{
 };
 use gph_core::index::IndexedNote;
 use gph_core::{Index, NoteLinks, SearchHit, TagCount, Vault};
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use preview::{extract_wiki_targets, parse_preview_blocks, PreviewBlock};
 
 const BG: u32 = 0x0f1117;
@@ -33,6 +36,7 @@ enum FocusArea {
     Editor,
     Search,
     NewNote,
+    RenameNote,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +49,8 @@ enum ViewMode {
 struct GrapheneApp {
     vault: Vault,
     index: Index,
+    _watcher: Option<RecommendedWatcher>,
+    watch_rx: Receiver<()>,
     notes: Vec<IndexedNote>,
     tags: Vec<TagCount>,
     collapsed_folders: HashSet<String>,
@@ -55,19 +61,51 @@ struct GrapheneApp {
     search_hits: Vec<SearchHit>,
     search_selected: usize,
     new_note_title: String,
+    rename_input: String,
+    confirm_delete: bool,
     view_mode: ViewMode,
     focus_area: FocusArea,
     focus_handle: FocusHandle,
     status: String,
 }
 
+fn spawn_vault_watcher(root: &Path) -> (Option<RecommendedWatcher>, Receiver<()>) {
+    let (tx, rx) = channel();
+    let mut watcher = match notify::recommended_watcher(move |res: notify::Result<Event>| {
+        if let Ok(event) = res {
+            let touches_md = event.paths.iter().any(|p| {
+                let s = p.to_string_lossy();
+                !s.contains("/.gph/")
+                    && !s.contains("\\.gph\\")
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("md"))
+                        .unwrap_or(false)
+            });
+            if touches_md {
+                let _ = tx.send(());
+            }
+        }
+    }) {
+        Ok(w) => w,
+        Err(_) => return (None, rx),
+    };
+    if watcher.watch(root, RecursiveMode::Recursive).is_err() {
+        return (None, rx);
+    }
+    (Some(watcher), rx)
+}
+
 impl GrapheneApp {
     fn new(vault: Vault, index: Index, cx: &mut Context<Self>) -> Self {
         let notes = index.list_notes().unwrap_or_default();
         let tags = index.list_tags().unwrap_or_default();
+        let (watcher, watch_rx) = spawn_vault_watcher(vault.root());
         let mut app = Self {
             vault,
             index,
+            _watcher: watcher,
+            watch_rx,
             notes,
             tags,
             collapsed_folders: HashSet::new(),
@@ -78,6 +116,8 @@ impl GrapheneApp {
             search_hits: Vec::new(),
             search_selected: 0,
             new_note_title: String::new(),
+            rename_input: String::new(),
+            confirm_delete: false,
             view_mode: ViewMode::Split,
             focus_area: FocusArea::Editor,
             focus_handle: cx.focus_handle(),
@@ -88,6 +128,30 @@ impl GrapheneApp {
         if let Some(first) = app.notes.first().map(|n| n.path.clone()) {
             app.open_note(&first);
         }
+
+        // Poll file-watcher events cleanly without blocking the UI thread.
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(600))
+                .await;
+            let ok = this
+                .update(cx, |app, cx| {
+                    let mut changed = false;
+                    while app.watch_rx.try_recv().is_ok() {
+                        changed = true;
+                    }
+                    if changed {
+                        app.reload_metadata();
+                        cx.notify();
+                    }
+                })
+                .is_ok();
+            if !ok {
+                break;
+            }
+        })
+        .detach();
+
         app
     }
 
@@ -137,12 +201,16 @@ impl GrapheneApp {
         };
         save_last_vault_path(vault.root());
         self.flush_if_dirty();
+        let (watcher, watch_rx) = spawn_vault_watcher(vault.root());
+        self._watcher = watcher;
+        self.watch_rx = watch_rx;
         self.vault = vault;
         self.index = index;
         self.collapsed_folders.clear();
         self.search_query.clear();
         self.search_hits.clear();
         self.active_path = None;
+        self.confirm_delete = false;
         self.links = None;
         self.buffer = EditorBuffer::default();
         self.reload_metadata();
@@ -165,6 +233,7 @@ impl GrapheneApp {
                 self.active_path = Some(rel_path.to_string());
                 self.buffer = EditorBuffer::from_markdown(&raw);
                 self.links = self.index.get_links(rel_path).ok().flatten();
+                self.confirm_delete = false;
                 self.focus_area = FocusArea::Editor;
                 self.status = format!("Opened {rel_path}");
             }
@@ -210,6 +279,13 @@ impl GrapheneApp {
         }
     }
 
+    fn active_folder(&self) -> String {
+        self.active_path
+            .as_deref()
+            .and_then(|p| p.rfind('/').map(|i| p[..i].to_string()))
+            .unwrap_or_default()
+    }
+
     fn create_note_from_input(&mut self) {
         let title = self.new_note_title.trim().to_string();
         if title.is_empty() {
@@ -217,7 +293,8 @@ impl GrapheneApp {
             return;
         }
         self.flush_if_dirty();
-        match self.vault.create_note(&title) {
+        let folder = self.active_folder();
+        match self.vault.create_note_in(&folder, &title) {
             Ok(path) => {
                 self.new_note_title.clear();
                 self.reload_metadata();
@@ -230,6 +307,52 @@ impl GrapheneApp {
             Err(err) => {
                 self.status = format!("Create error: {err}");
                 self.focus_area = FocusArea::Editor;
+            }
+        }
+    }
+
+    fn rename_active_note(&mut self) {
+        let Some(old_path) = self.active_path.clone() else {
+            return;
+        };
+        let target = self.rename_input.trim().to_string();
+        if target.is_empty() || target == old_path {
+            self.focus_area = FocusArea::Editor;
+            return;
+        }
+        self.flush_if_dirty();
+        match self.vault.rename_note(&old_path, &target) {
+            Ok(moved) => {
+                self.reload_metadata();
+                self.open_note(&moved);
+                self.status = format!("Renamed to {moved}");
+            }
+            Err(err) => {
+                self.status = format!("Rename error: {err}");
+                self.focus_area = FocusArea::Editor;
+            }
+        }
+    }
+
+    fn delete_active_note(&mut self) {
+        let Some(target) = self.active_path.clone() else {
+            return;
+        };
+        match self.vault.delete_note(&target) {
+            Ok(()) => {
+                self.confirm_delete = false;
+                self.active_path = None;
+                self.links = None;
+                self.buffer = EditorBuffer::default();
+                self.reload_metadata();
+                if let Some(first) = self.notes.first().map(|n| n.path.clone()) {
+                    self.open_note(&first);
+                }
+                self.status = format!("Deleted {target}");
+            }
+            Err(err) => {
+                self.confirm_delete = false;
+                self.status = format!("Delete error: {err}");
             }
         }
     }
@@ -403,6 +526,21 @@ impl GrapheneApp {
                 _ => {
                     if let Some(ch) = ks.key_char.as_deref() {
                         self.new_note_title.push_str(ch);
+                    }
+                }
+            },
+            FocusArea::RenameNote => match ks.key.as_str() {
+                "escape" => {
+                    self.rename_input.clear();
+                    self.focus_area = FocusArea::Editor;
+                }
+                "backspace" => {
+                    self.rename_input.pop();
+                }
+                "enter" => self.rename_active_note(),
+                _ => {
+                    if let Some(ch) = ks.key_char.as_deref() {
+                        self.rename_input.push_str(ch);
                     }
                 }
             },
@@ -665,6 +803,7 @@ impl Render for GrapheneApp {
         let active_path = self.active_path.clone();
         let search_focused = self.focus_area == FocusArea::Search;
         let new_note_focused = self.focus_area == FocusArea::NewNote;
+        let rename_focused = self.focus_area == FocusArea::RenameNote;
         let grouped = self.grouped_notes();
         let has_query = !self.search_query.trim().is_empty();
 
@@ -789,6 +928,18 @@ impl Render for GrapheneApp {
                                 } else {
                                     self.new_note_title.clone()
                                 })),
+                        )
+                    })
+                    .when(rename_focused, |el| {
+                        el.child(
+                            div()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(rgb(BG))
+                                .border_1()
+                                .border_color(rgb(WARN))
+                                .child(SharedString::from(format!("Rename: {}", self.rename_input))),
                         )
                     })
                     .child(
@@ -996,6 +1147,40 @@ impl Render for GrapheneApp {
                                                 cx.notify();
                                             }))),
                                     )
+                                    .when(self.active_path.is_some(), |el| {
+                                        el.child(
+                                            action_btn("btn-rename", "Rename").on_click(cx.listener(
+                                                |this, _, _, cx| {
+                                                    if let Some(p) = this.active_path.clone() {
+                                                        this.rename_input = p;
+                                                        this.focus_area = FocusArea::RenameNote;
+                                                        this.confirm_delete = false;
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            )),
+                                        )
+                                        .child(
+                                            action_btn(
+                                                "btn-delete",
+                                                if self.confirm_delete {
+                                                    "Confirm?"
+                                                } else {
+                                                    "Delete"
+                                                },
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if this.confirm_delete {
+                                                    this.delete_active_note();
+                                                } else {
+                                                    this.confirm_delete = true;
+                                                    this.status = "Click Confirm? to delete note permanently"
+                                                        .to_string();
+                                                }
+                                                cx.notify();
+                                            })),
+                                        )
+                                    })
                                     .child(
                                         action_btn("btn-save", "Save").on_click(cx.listener(
                                             |this, _, _, cx| {
@@ -1068,11 +1253,15 @@ impl Render for GrapheneApp {
                             })
                             .children(backlinks.into_iter().enumerate().map(|(idx, b)| {
                                 let target = b.note_path.clone();
+                                let ctx_snippet = b.context.clone();
                                 div()
                                     .id(("backlink", idx))
                                     .px_2()
                                     .py_1()
                                     .rounded_md()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
                                     .cursor_pointer()
                                     .hover(|s| s.bg(rgb(BG_HOVER)))
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1080,6 +1269,14 @@ impl Render for GrapheneApp {
                                         cx.notify();
                                     }))
                                     .child(SharedString::from(format!("← {}", b.note_path)))
+                                    .when_some(ctx_snippet, |el, snip| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(MUTED))
+                                                .child(SharedString::from(snip)),
+                                        )
+                                    })
                             }))
                             .child(
                                 div()
