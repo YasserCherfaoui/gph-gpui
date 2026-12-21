@@ -1317,42 +1317,65 @@ impl GrapheneApp {
                 let content_el = if has_sel {
                     div()
                         .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
+                        .items_center()
                         .when(rtl, |d| d.justify_end())
                         .when(!sel_before.is_empty(), |d| {
-                            d.child(SharedString::from(sel_before.to_string()))
+                            d.child(
+                                div()
+                                    .min_w_0()
+                                    .child(SharedString::from(sel_before.to_string())),
+                            )
                         })
                         .child(
                             div()
+                                .min_w_0()
                                 .bg(rgb(0x2a4a82))
                                 .text_color(rgb(0xffffff))
                                 .rounded_xs()
                                 .child(SharedString::from(sel_mid.to_string())),
                         )
                         .when(is_active, |d| {
-                            d.child(div().w(px(2.)).h(px(16.)).bg(rgb(ACCENT)))
+                            d.child(div().w(px(2.)).h(px(16.)).flex_shrink_0().bg(rgb(ACCENT)))
                         })
                         .when(!sel_after.is_empty(), |d| {
-                            d.child(SharedString::from(sel_after.to_string()))
+                            d.child(
+                                div()
+                                    .min_w_0()
+                                    .child(SharedString::from(sel_after.to_string())),
+                            )
                         })
                 } else if is_active {
                     let (before, after) = self.buffer.split_active_line();
                     div()
                         .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
+                        .items_center()
                         .when(rtl, |d| d.justify_end())
-                        .child(SharedString::from(before.to_string()))
-                        .child(div().w(px(2.)).h(px(16.)).bg(rgb(ACCENT)))
-                        .child(SharedString::from(if after.is_empty() {
-                            " ".to_string()
-                        } else {
-                            after.to_string()
-                        }))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .child(SharedString::from(before.to_string())),
+                        )
+                        .child(div().w(px(2.)).h(px(16.)).flex_shrink_0().bg(rgb(ACCENT)))
+                        .child(
+                            div().min_w_0().child(SharedString::from(if after.is_empty() {
+                                " ".to_string()
+                            } else {
+                                after.to_string()
+                            })),
+                        )
                 } else {
                     div()
                         .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
                         .when(rtl, |d| d.flex().justify_end())
                         .child(SharedString::from(if line.is_empty() {
                             " ".to_string()
@@ -1363,9 +1386,11 @@ impl GrapheneApp {
 
                 div()
                     .id(("ed-line", row_idx))
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_row()
-                    .items_center()
+                    .items_start()
                     .gap_3()
                     .px_2()
                     .py_0p5()
@@ -1403,6 +1428,7 @@ impl GrapheneApp {
                     .child(
                         div()
                             .w(px(28.))
+                            .flex_shrink_0()
                             .text_xs()
                             .text_color(if is_active { rgb(ACCENT) } else { rgb(0x4b5263) })
                             .child(SharedString::from(line_num)),
