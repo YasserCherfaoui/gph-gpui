@@ -16,7 +16,10 @@ use gpui::{
     TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use gph_core::index::IndexedNote;
-use gph_core::{parse_hex_color, Index, NoteLinks, SearchHit, TagCount, ThemeConfig, ThemeMode, Vault};
+use gph_core::{
+    linkify_mention, parse_hex_color, Index, MentionHit, NoteLinks, SearchHit, TagCount,
+    ThemeConfig, ThemeMode, Vault,
+};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use preview::{parse_preview_blocks, InlineSpan, PreviewBlock};
 
@@ -234,6 +237,7 @@ struct GrapheneApp {
     active_path: Option<String>,
     buffer: EditorBuffer,
     links: Option<NoteLinks>,
+    mentions: Vec<MentionHit>,
     search_query: String,
     search_hits: Vec<SearchHit>,
     search_selected: usize,
@@ -307,6 +311,7 @@ impl GrapheneApp {
             active_path: None,
             buffer: EditorBuffer::default(),
             links: None,
+            mentions: Vec::new(),
             search_query: String::new(),
             search_hits: Vec::new(),
             search_selected: 0,
@@ -438,6 +443,10 @@ impl GrapheneApp {
         self.tags = self.index.list_tags().unwrap_or_default();
         if let Some(path) = self.active_path.clone() {
             self.links = self.index.get_links(&path).ok().flatten();
+            self.mentions = self
+                .index
+                .unlinked_mentions(&self.vault, &path)
+                .unwrap_or_default();
         }
     }
 
@@ -505,6 +514,7 @@ impl GrapheneApp {
         self.active_path = None;
         self.confirm_delete = false;
         self.links = None;
+        self.mentions.clear();
         self.buffer = EditorBuffer::default();
         self.reload_metadata();
         if let Some(first) = self.notes.first().map(|n| n.path.clone()) {
@@ -526,6 +536,10 @@ impl GrapheneApp {
                 self.active_path = Some(rel_path.to_string());
                 self.buffer = EditorBuffer::from_markdown(&raw);
                 self.links = self.index.get_links(rel_path).ok().flatten();
+                self.mentions = self
+                    .index
+                    .unlinked_mentions(&self.vault, rel_path)
+                    .unwrap_or_default();
                 self.confirm_delete = false;
                 self.focus_area = FocusArea::Editor;
                 self.status = format!("Opened {rel_path}");
@@ -615,15 +629,47 @@ impl GrapheneApp {
             return;
         }
         self.flush_if_dirty();
-        match self.vault.rename_note(&old_path, &target) {
-            Ok(moved) => {
+        match self.vault.rename_note_with_links(&old_path, &target, false) {
+            Ok((moved, report)) => {
                 self.reload_metadata();
                 self.open_note(&moved);
-                self.status = format!("Renamed to {moved}");
+                self.status = if report.total_replacements > 0 {
+                    format!(
+                        "Renamed to {moved} ({} link(s) updated in {} file(s))",
+                        report.total_replacements,
+                        report.files.len()
+                    )
+                } else {
+                    format!("Renamed to {moved}")
+                };
             }
             Err(err) => {
                 self.status = format!("Rename error: {err}");
                 self.focus_area = FocusArea::Editor;
+            }
+        }
+    }
+
+    fn linkify_mention_hit(&mut self, hit: &MentionHit) {
+        let Some(active) = self.active_path.clone() else {
+            return;
+        };
+        let target_stem = Path::new(&active)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&active)
+            .to_string();
+        if let Ok(raw) = self.vault.read_note(&hit.note_path) {
+            if let Some(updated) =
+                linkify_mention(&raw, hit.line_number, &hit.matched_text, &target_stem)
+            {
+                if self.vault.write_note(&hit.note_path, &updated).is_ok() {
+                    self.status = format!(
+                        "Linked mention in {}:{}",
+                        hit.note_path, hit.line_number
+                    );
+                    self.reload_metadata();
+                }
             }
         }
     }
@@ -637,6 +683,7 @@ impl GrapheneApp {
                 self.confirm_delete = false;
                 self.active_path = None;
                 self.links = None;
+                self.mentions.clear();
                 self.buffer = EditorBuffer::default();
                 self.reload_metadata();
                 if let Some(first) = self.notes.first().map(|n| n.path.clone()) {
@@ -2508,7 +2555,89 @@ impl Render for GrapheneApp {
                                         cx.notify();
                                     }))
                                     .child(SharedString::from(format!("→ [[{}]]", o.target_raw)))
-                            })),
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .mt_3()
+                                    .child(SharedString::from(format!(
+                                        "UNLINKED MENTIONS ({})",
+                                        self.mentions.len()
+                                    ))),
+                            )
+                            .when(self.mentions.is_empty(), |el| {
+                                el.child(div().text_xs().text_color(rgb(0x5b6274)).child("None found"))
+                            })
+                            .children(self.mentions.clone().into_iter().enumerate().map(
+                                |(idx, m)| {
+                                    let open_p = m.note_path.clone();
+                                    let hit_for_btn = m.clone();
+                                    div()
+                                        .p_2()
+                                        .rounded_md()
+                                        .bg(rgb(pal.bg))
+                                        .border_1()
+                                        .border_color(rgb(pal.border))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .id(("mention-open", idx))
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(pal.text))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.text_color(rgb(pal.accent)))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.open_note(&open_p);
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(SharedString::from(format!(
+                                                            "{}:{}",
+                                                            m.title, m.line_number
+                                                        ))),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(("mention-link", idx))
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .bg(rgb(pal.bg_active))
+                                                        .text_xs()
+                                                        .text_color(rgb(pal.accent_bright))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(rgb(pal.bg_hover)))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.linkify_mention_hit(
+                                                                    &hit_for_btn,
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child("Link"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(pal.muted))
+                                                .child(SharedString::from(m.snippet)),
+                                        )
+                                },
+                            )),
                     ),
             ))
             )
