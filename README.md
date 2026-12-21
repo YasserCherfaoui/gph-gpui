@@ -44,12 +44,16 @@ cargo test --locked
 | Shortcut | Action |
 | --- | --- |
 | `Cmd/Ctrl+S` | Save active note and re-index `.gph/index.db` |
-| `Cmd/Ctrl+K` | Focus instant FTS5 search input |
+| `Cmd/Ctrl+K` | Focus instant FTS5 search input (`↑`/`↓` + `Enter` to open) |
 | `Cmd/Ctrl+D` | Open or create today's daily note |
 | `Cmd/Ctrl+N` | Prompt to create a new note |
-| `Arrow keys` / `Home` / `End` | Move cursor in editor |
-| `Enter` / `Backspace` / `Delete` | Edit lines (UTF-8 char-safe) |
-| `Esc` | Exit search or new-note input back to editor |
+| `Cmd/Ctrl+Z` / `Cmd/Ctrl+Shift+Z` | Undo / Redo |
+| `Cmd/Ctrl+A` / `C` / `X` / `V` | Select All, Copy, Cut, Paste |
+| `Shift+Arrow` | Extend text selection |
+| `Alt/Option+Left/Right` | Move by word |
+| `Alt/Option+Backspace` | Delete previous word |
+| `Cmd/Ctrl+Q` | Flush unsaved changes and quit |
+| `Esc` | Cancel Search / New Note input or clear selection |
 
 See the full user manual in [`gph-docs/manuals/gph-gpui.md`](https://github.com/YasserCherfaoui/gph-docs/blob/main/manuals/gph-gpui.md).
 

@@ -1,15 +1,32 @@
 mod editor;
+mod preview;
 
+use std::collections::{BTreeMap, HashSet};
 use std::env;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use editor::EditorBuffer;
 use gpui::{
-    div, prelude::*, px, rgb, size, App, Bounds, Context, FocusHandle, KeyDownEvent,
-    SharedString, Window, WindowBounds, WindowOptions,
+    div, prelude::*, px, rgb, size, App, Bounds, ClipboardItem, Context, FocusHandle, FontWeight,
+    KeyDownEvent, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use gph_core::index::IndexedNote;
 use gph_core::{Index, NoteLinks, SearchHit, TagCount, Vault};
+use preview::{extract_wiki_targets, parse_preview_blocks, PreviewBlock};
+
+const BG: u32 = 0x0f1117;
+const BG_ELEV: u32 = 0x161922;
+const BG_HOVER: u32 = 0x202636;
+const BG_ACTIVE: u32 = 0x1e2c46;
+const BORDER: u32 = 0x262c3a;
+const TEXT: u32 = 0xe6e9f2;
+const MUTED: u32 = 0x8b93a7;
+const ACCENT: u32 = 0x6ea8fe;
+const TAG_COLOR: u32 = 0xa78bfa;
+const QUOTE_COLOR: u32 = 0x94a3b8;
+const CODE_BG: u32 = 0x131722;
+const WARN: u32 = 0xf59e0b;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FocusArea {
@@ -18,18 +35,27 @@ enum FocusArea {
     NewNote,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Edit,
+    Split,
+    Preview,
+}
+
 struct GrapheneApp {
     vault: Vault,
     index: Index,
     notes: Vec<IndexedNote>,
     tags: Vec<TagCount>,
+    collapsed_folders: HashSet<String>,
     active_path: Option<String>,
     buffer: EditorBuffer,
     links: Option<NoteLinks>,
     search_query: String,
     search_hits: Vec<SearchHit>,
+    search_selected: usize,
     new_note_title: String,
-    preview_mode: bool,
+    view_mode: ViewMode,
     focus_area: FocusArea,
     focus_handle: FocusHandle,
     status: String,
@@ -44,16 +70,18 @@ impl GrapheneApp {
             index,
             notes,
             tags,
+            collapsed_folders: HashSet::new(),
             active_path: None,
             buffer: EditorBuffer::default(),
             links: None,
             search_query: String::new(),
             search_hits: Vec::new(),
+            search_selected: 0,
             new_note_title: String::new(),
-            preview_mode: false,
+            view_mode: ViewMode::Split,
             focus_area: FocusArea::Editor,
             focus_handle: cx.focus_handle(),
-            status: "Ready — Cmd/Ctrl+S: save | Cmd/Ctrl+K: search | Cmd/Ctrl+D: daily | Cmd/Ctrl+N: new"
+            status: "Cmd+S: save  |  Cmd+K: search  |  Cmd+D: daily  |  Cmd+N: new  |  Cmd+Z: undo"
                 .to_string(),
         };
 
@@ -75,7 +103,63 @@ impl GrapheneApp {
         }
     }
 
+    fn flush_if_dirty(&mut self) {
+        if self.buffer.dirty && self.active_path.is_some() {
+            self.save_active_note();
+        }
+    }
+
+    fn switch_vault_dialog(&mut self) {
+        let Some(folder) = rfd::FileDialog::new()
+            .set_title("Open or Initialize Graphene Vault")
+            .pick_folder()
+        else {
+            return;
+        };
+        let vault_res = if folder.join(".gph").is_dir() {
+            Vault::open(&folder)
+        } else {
+            Vault::init(&folder)
+        };
+        let vault = match vault_res {
+            Ok(v) => v,
+            Err(err) => {
+                self.status = format!("Vault error: {err}");
+                return;
+            }
+        };
+        let index = match Index::open_and_sync(&vault) {
+            Ok(i) => i,
+            Err(err) => {
+                self.status = format!("Index error: {err}");
+                return;
+            }
+        };
+        save_last_vault_path(vault.root());
+        self.flush_if_dirty();
+        self.vault = vault;
+        self.index = index;
+        self.collapsed_folders.clear();
+        self.search_query.clear();
+        self.search_hits.clear();
+        self.active_path = None;
+        self.links = None;
+        self.buffer = EditorBuffer::default();
+        self.reload_metadata();
+        if let Some(first) = self.notes.first().map(|n| n.path.clone()) {
+            self.open_note(&first);
+        }
+        self.status = format!(
+            "Opened vault {} ({} notes)",
+            self.vault.root().display(),
+            self.notes.len()
+        );
+    }
+
     fn open_note(&mut self, rel_path: &str) {
+        if self.active_path.as_deref() != Some(rel_path) {
+            self.flush_if_dirty();
+        }
         match self.vault.read_note(rel_path) {
             Ok(raw) => {
                 self.active_path = Some(rel_path.to_string());
@@ -109,6 +193,7 @@ impl GrapheneApp {
     }
 
     fn open_daily_note(&mut self) {
+        self.flush_if_dirty();
         match self.vault.ensure_daily_note(None) {
             Ok((path, created)) => {
                 self.reload_metadata();
@@ -131,12 +216,15 @@ impl GrapheneApp {
             self.focus_area = FocusArea::Editor;
             return;
         }
+        self.flush_if_dirty();
         match self.vault.create_note(&title) {
             Ok(path) => {
                 self.new_note_title.clear();
                 self.reload_metadata();
                 self.open_note(&path);
-                self.preview_mode = false;
+                if self.view_mode == ViewMode::Preview {
+                    self.view_mode = ViewMode::Split;
+                }
                 self.status = format!("Created {path}");
             }
             Err(err) => {
@@ -165,23 +253,47 @@ impl GrapheneApp {
     fn update_search(&mut self) {
         if self.search_query.trim().is_empty() {
             self.search_hits.clear();
+            self.search_selected = 0;
             return;
         }
-        match self.index.search(&self.search_query, 25) {
-            Ok(hits) => self.search_hits = hits,
+        match self.index.search(&self.search_query, 30) {
+            Ok(hits) => {
+                self.search_hits = hits;
+                self.search_selected = 0;
+            }
             Err(err) => {
                 self.search_hits.clear();
+                self.search_selected = 0;
                 self.status = format!("Search error: {err}");
             }
         }
     }
 
+    fn grouped_notes(&self) -> BTreeMap<String, Vec<IndexedNote>> {
+        let mut groups: BTreeMap<String, Vec<IndexedNote>> = BTreeMap::new();
+        for note in &self.notes {
+            let folder = match note.path.rfind('/') {
+                Some(idx) => note.path[..idx].to_string(),
+                None => "/".to_string(),
+            };
+            groups.entry(folder).or_default().push(note.clone());
+        }
+        groups
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         let cmd_or_ctrl = ks.modifiers.platform || ks.modifiers.control;
+        let shift = ks.modifiers.shift;
+        let alt = ks.modifiers.alt;
 
         if cmd_or_ctrl {
             match ks.key.as_str() {
+                "q" => {
+                    self.flush_if_dirty();
+                    cx.quit();
+                    return;
+                }
                 "s" => {
                     self.save_active_note();
                     cx.notify();
@@ -203,6 +315,44 @@ impl GrapheneApp {
                     cx.notify();
                     return;
                 }
+                "z" if self.focus_area == FocusArea::Editor => {
+                    if shift {
+                        self.buffer.redo();
+                    } else {
+                        self.buffer.undo();
+                    }
+                    cx.notify();
+                    return;
+                }
+                "a" if self.focus_area == FocusArea::Editor => {
+                    self.buffer.select_all();
+                    cx.notify();
+                    return;
+                }
+                "c" if self.focus_area == FocusArea::Editor => {
+                    if let Some(selected) = self.buffer.selected_text() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                        self.status = "Copied selection".to_string();
+                    }
+                    cx.notify();
+                    return;
+                }
+                "x" if self.focus_area == FocusArea::Editor => {
+                    if let Some(cut) = self.buffer.cut_selection() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(cut));
+                        self.status = "Cut selection".to_string();
+                    }
+                    cx.notify();
+                    return;
+                }
+                "v" if self.focus_area == FocusArea::Editor => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        self.buffer.insert_str(&text);
+                        self.status = "Pasted from clipboard".to_string();
+                    }
+                    cx.notify();
+                    return;
+                }
                 _ => {}
             }
         }
@@ -214,9 +364,22 @@ impl GrapheneApp {
                     self.search_query.pop();
                     self.update_search();
                 }
+                "down" => {
+                    if !self.search_hits.is_empty() {
+                        self.search_selected =
+                            (self.search_selected + 1).min(self.search_hits.len() - 1);
+                    }
+                }
+                "up" => {
+                    self.search_selected = self.search_selected.saturating_sub(1);
+                }
                 "enter" => {
-                    if let Some(first) = self.search_hits.first().map(|h| h.path.clone()) {
-                        self.open_note(&first);
+                    if let Some(hit) = self
+                        .search_hits
+                        .get(self.search_selected)
+                        .map(|h| h.path.clone())
+                    {
+                        self.open_note(&hit);
                     } else {
                         self.focus_area = FocusArea::Editor;
                     }
@@ -244,19 +407,38 @@ impl GrapheneApp {
                 }
             },
             FocusArea::Editor => {
-                if self.preview_mode {
+                if self.view_mode == ViewMode::Preview {
                     return;
                 }
                 match ks.key.as_str() {
-                    "left" => self.buffer.move_left(),
-                    "right" => self.buffer.move_right(),
-                    "up" => self.buffer.move_up(),
-                    "down" => self.buffer.move_down(),
-                    "home" => self.buffer.move_home(),
-                    "end" => self.buffer.move_end(),
+                    "left" => {
+                        if alt {
+                            self.buffer.move_word_left(shift);
+                        } else {
+                            self.buffer.move_left(shift);
+                        }
+                    }
+                    "right" => {
+                        if alt {
+                            self.buffer.move_word_right(shift);
+                        } else {
+                            self.buffer.move_right(shift);
+                        }
+                    }
+                    "up" => self.buffer.move_up(shift),
+                    "down" => self.buffer.move_down(shift),
+                    "home" => self.buffer.move_home(shift),
+                    "end" => self.buffer.move_end(shift),
                     "enter" => self.buffer.insert_newline(),
-                    "backspace" => self.buffer.backspace(),
+                    "backspace" => {
+                        if alt {
+                            self.buffer.delete_word_backward();
+                        } else {
+                            self.buffer.backspace();
+                        }
+                    }
                     "delete" => self.buffer.delete(),
+                    "escape" => self.buffer.clear_selection(),
                     "tab" => self.buffer.insert_str("  "),
                     _ => {
                         if let Some(ch) = ks.key_char.as_deref() {
@@ -268,38 +450,223 @@ impl GrapheneApp {
         }
         cx.notify();
     }
+
+    fn render_editor_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_editing = self.focus_area == FocusArea::Editor;
+        let line_count = self.buffer.lines.len();
+
+        div()
+            .id("editor-scroll")
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .overflow_y_scroll()
+            .bg(rgb(BG))
+            .p_4()
+            .font_family("Menlo")
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .cursor_text()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.focus_area = FocusArea::Editor;
+                cx.notify();
+            }))
+            .children((0..line_count).map(|row_idx| {
+                let line = &self.buffer.lines[row_idx];
+                let is_active = is_editing && row_idx == self.buffer.cursor.row;
+                let is_selected = self.buffer.is_row_selected(row_idx);
+                let line_num = format!("{:>3}", row_idx + 1);
+                let color = line_tint(line);
+
+                let content_el = if is_active {
+                    let (before, after) = self.buffer.split_active_line();
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_row()
+                        .child(SharedString::from(before.to_string()))
+                        .child(div().w(px(2.)).h(px(16.)).bg(rgb(ACCENT)))
+                        .child(SharedString::from(if after.is_empty() {
+                            " ".to_string()
+                        } else {
+                            after.to_string()
+                        }))
+                } else {
+                    div().flex_1().child(SharedString::from(if line.is_empty() {
+                        " ".to_string()
+                    } else {
+                        line.clone()
+                    }))
+                };
+
+                div()
+                    .id(("ed-line", row_idx))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(if is_selected {
+                        rgb(BG_ACTIVE)
+                    } else if is_active {
+                        rgb(0x181d29)
+                    } else {
+                        rgb(BG)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.focus_area = FocusArea::Editor;
+                        this.buffer.set_cursor_row(row_idx);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(px(28.))
+                            .text_xs()
+                            .text_color(if is_active { rgb(ACCENT) } else { rgb(0x4b5263) })
+                            .child(SharedString::from(line_num)),
+                    )
+                    .child(content_el.text_color(rgb(color)))
+            }))
+    }
+
+    fn render_preview_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let markdown = self.buffer.to_markdown();
+        let blocks = parse_preview_blocks(&markdown);
+
+        div()
+            .id("preview-scroll")
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .overflow_y_scroll()
+            .bg(rgb(BG))
+            .p_6()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .children(blocks.into_iter().enumerate().map(|(idx, block)| match block {
+                PreviewBlock::Heading { level, text } => {
+                    let el = div()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(if level <= 2 { TEXT } else { ACCENT }))
+                        .child(SharedString::from(text));
+                    match level {
+                        1 => el.text_2xl().mt_2(),
+                        2 => el.text_xl().mt_2(),
+                        _ => el.text_lg().mt_1(),
+                    }
+                    .into_any_element()
+                }
+                PreviewBlock::Paragraph { text } => {
+                    let targets = extract_wiki_targets(&text);
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_color(rgb(TEXT))
+                                .child(SharedString::from(text)),
+                        )
+                        .when(!targets.is_empty(), |el| {
+                            el.child(
+                                div().flex().flex_wrap().gap_1().children(
+                                    targets.into_iter().enumerate().map(|(ti, target)| {
+                                        let label = format!("↗ {target}");
+                                        div()
+                                            .id(("pv-link", idx * 100 + ti))
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(rgb(BG_ACTIVE))
+                                            .text_xs()
+                                            .text_color(rgb(ACCENT))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(BG_HOVER)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.open_wiki_link(&target);
+                                                cx.notify();
+                                            }))
+                                            .child(SharedString::from(label))
+                                    }),
+                                ),
+                            )
+                        })
+                        .into_any_element()
+                }
+                PreviewBlock::CodeBlock { text } => div()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(CODE_BG))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .font_family("Menlo")
+                    .text_xs()
+                    .text_color(rgb(TEXT))
+                    .child(SharedString::from(text))
+                    .into_any_element(),
+                PreviewBlock::BlockQuote { text } => div()
+                    .pl_3()
+                    .py_1()
+                    .border_l_2()
+                    .border_color(rgb(ACCENT))
+                    .text_color(rgb(QUOTE_COLOR))
+                    .child(SharedString::from(text))
+                    .into_any_element(),
+                PreviewBlock::ListItem {
+                    ordered,
+                    index,
+                    text,
+                } => {
+                    let bullet = if ordered {
+                        format!("{index}.")
+                    } else {
+                        "•".to_string()
+                    };
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .pl_2()
+                        .child(div().text_color(rgb(ACCENT)).child(SharedString::from(bullet)))
+                        .child(div().flex_1().text_color(rgb(TEXT)).child(SharedString::from(text)))
+                        .into_any_element()
+                }
+                PreviewBlock::Rule => div()
+                    .h(px(1.))
+                    .w_full()
+                    .bg(rgb(BORDER))
+                    .my_2()
+                    .into_any_element(),
+            }))
+    }
+}
+
+fn line_tint(line: &str) -> u32 {
+    let t = line.trim_start();
+    if t.starts_with('#') {
+        ACCENT
+    } else if t.starts_with('>') {
+        QUOTE_COLOR
+    } else if t.starts_with("```") {
+        TAG_COLOR
+    } else if t.contains("[[") && t.contains("]]") {
+        0x93c5fd
+    } else {
+        TEXT
+    }
 }
 
 impl Render for GrapheneApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let bg = rgb(0x0f1117);
-        let bg_elev = rgb(0x161922);
-        let bg_hover = rgb(0x1f2431);
-        let border = rgb(0x262c3a);
-        let text = rgb(0xe6e9f2);
-        let muted = rgb(0x8b93a7);
-        let accent = rgb(0x6ea8fe);
-        let tag_color = rgb(0xa78bfa);
-
         let active_path = self.active_path.clone();
         let search_focused = self.focus_area == FocusArea::Search;
         let new_note_focused = self.focus_area == FocusArea::NewNote;
-
-        // Sidebar note list (or search results when query is non-empty)
-        let sidebar_items: Vec<(String, String)> = if !self.search_query.trim().is_empty() {
-            self.search_hits
-                .iter()
-                .map(|h| (h.path.clone(), h.title.clone()))
-                .collect()
-        } else {
-            self.notes
-                .iter()
-                .map(|n| {
-                    let label = n.path.split('/').last().unwrap_or(&n.path).to_string();
-                    (n.path.clone(), label)
-                })
-                .collect()
-        };
+        let grouped = self.grouped_notes();
+        let has_query = !self.search_query.trim().is_empty();
 
         let backlinks = self
             .links
@@ -313,7 +680,6 @@ impl Render for GrapheneApp {
             .unwrap_or_default();
 
         let note_header = match &self.active_path {
-            Some(p) if self.buffer.dirty => format!("{p} ●"),
             Some(p) => p.clone(),
             None => "No note selected".to_string(),
         };
@@ -324,17 +690,17 @@ impl Render for GrapheneApp {
             .flex()
             .flex_row()
             .size_full()
-            .bg(bg)
-            .text_color(text)
+            .bg(rgb(BG))
+            .text_color(rgb(TEXT))
             .text_sm()
             // Left sidebar
             .child(
                 div()
-                    .w(px(260.))
+                    .w(px(270.))
                     .h_full()
-                    .bg(bg_elev)
+                    .bg(rgb(BG_ELEV))
                     .border_r_1()
-                    .border_color(border)
+                    .border_color(rgb(BORDER))
                     .flex()
                     .flex_col()
                     .p_3()
@@ -344,56 +710,60 @@ impl Render for GrapheneApp {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(div().font_weight(gpui::FontWeight::BOLD).child("Graphene"))
-                            .child(div().text_xs().text_color(muted).child("gpui")),
+                            .child(div().font_weight(FontWeight::BOLD).child("Graphene"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .rounded_sm()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .child("gpui"),
+                            ),
                     )
                     .child(
                         div()
                             .flex()
-                            .gap_2()
+                            .gap_1p5()
                             .child(
-                                div()
-                                    .id("btn-daily")
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(bg_hover)
-                                    .border_1()
-                                    .border_color(border)
-                                    .cursor_pointer()
+                                action_btn("btn-vault", "Open")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.switch_vault_dialog();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                action_btn("btn-daily", "Daily")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_daily_note();
                                         cx.notify();
-                                    }))
-                                    .child("Daily"),
+                                    })),
                             )
                             .child(
-                                div()
-                                    .id("btn-new")
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(bg_hover)
-                                    .border_1()
-                                    .border_color(border)
-                                    .cursor_pointer()
+                                action_btn("btn-new", "+ New")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.focus_area = FocusArea::NewNote;
                                         this.new_note_title.clear();
                                         cx.notify();
-                                    }))
-                                    .child("+ New"),
+                                    })),
                             ),
                     )
                     .child(
                         div()
                             .id("search-input")
-                            .px_2()
-                            .py_1()
+                            .px_2p5()
+                            .py_1p5()
                             .rounded_md()
-                            .bg(bg)
+                            .bg(rgb(BG))
                             .border_1()
-                            .border_color(if search_focused { accent } else { border })
+                            .border_color(rgb(if search_focused { ACCENT } else { BORDER }))
+                            .text_color(rgb(if self.search_query.is_empty() {
+                                MUTED
+                            } else {
+                                TEXT
+                            }))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.focus_area = FocusArea::Search;
@@ -408,14 +778,14 @@ impl Render for GrapheneApp {
                     .when(new_note_focused, |el| {
                         el.child(
                             div()
-                                .px_2()
-                                .py_1()
+                                .px_2p5()
+                                .py_1p5()
                                 .rounded_md()
-                                .bg(bg)
+                                .bg(rgb(BG))
                                 .border_1()
-                                .border_color(accent)
+                                .border_color(rgb(ACCENT))
                                 .child(SharedString::from(if self.new_note_title.is_empty() {
-                                    "New note title (Enter)...".to_string()
+                                    "Note title (Enter)...".to_string()
                                 } else {
                                     self.new_note_title.clone()
                                 })),
@@ -423,65 +793,160 @@ impl Render for GrapheneApp {
                     })
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(muted)
-                            .mt_2()
-                            .child(SharedString::from(if self.search_query.trim().is_empty() {
-                                format!("NOTES ({})", sidebar_items.len())
-                            } else {
-                                format!("RESULTS ({})", sidebar_items.len())
-                            })),
-                    )
-                    .child(
-                        div()
+                            .id("sidebar-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .overflow_hidden()
-                            .flex_1()
-                            .children(sidebar_items.into_iter().enumerate().map(|(idx, (path, label))| {
-                                let is_active = active_path.as_deref() == Some(path.as_str());
-                                let open_path = path.clone();
-                                div()
-                                    .id(("note-item", idx))
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(if is_active { rgb(0x1f2d47) } else { bg_elev })
-                                    .text_color(if is_active { accent } else { text })
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_note(&open_path);
-                                        cx.notify();
-                                    }))
-                                    .child(SharedString::from(label))
-                            })),
-                    )
-                    .when(!self.tags.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(SharedString::from(format!("TAGS ({})", self.tags.len()))),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_1()
-                                .children(self.tags.iter().take(12).map(|t| {
+                            .when(has_query, |el| {
+                                el.child(
                                     div()
                                         .text_xs()
-                                        .text_color(tag_color)
-                                        .child(SharedString::from(format!("#{}({})", t.tag, t.count)))
-                                })),
-                        )
-                    }),
+                                        .text_color(rgb(MUTED))
+                                        .mt_1()
+                                        .child(SharedString::from(format!(
+                                            "RESULTS ({})",
+                                            self.search_hits.len()
+                                        ))),
+                                )
+                                .children(self.search_hits.iter().enumerate().map(|(i, hit)| {
+                                    let is_sel = search_focused && i == self.search_selected;
+                                    let open_path = hit.path.clone();
+                                    div()
+                                        .id(("hit", i))
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(rgb(if is_sel { BG_ACTIVE } else { BG_ELEV }))
+                                        .text_color(rgb(if is_sel { ACCENT } else { TEXT }))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(BG_HOVER)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_note(&open_path);
+                                            cx.notify();
+                                        }))
+                                        .child(SharedString::from(hit.title.clone()))
+                                }))
+                            })
+                            .when(!has_query, |el| {
+                                let mut row_id = 0usize;
+                                let mut items = Vec::new();
+                                for (folder, notes) in grouped {
+                                    let collapsed = self.collapsed_folders.contains(&folder);
+                                    let folder_key = folder.clone();
+                                    let label = if folder == "/" {
+                                        format!("{} NOTES ({})", if collapsed { "▸" } else { "▾" }, notes.len())
+                                    } else {
+                                        format!("{} {} ({})", if collapsed { "▸" } else { "▾" }, folder, notes.len())
+                                    };
+                                    items.push(
+                                        div()
+                                            .id(("folder", row_id))
+                                            .text_xs()
+                                            .text_color(rgb(MUTED))
+                                            .mt_2()
+                                            .px_1()
+                                            .cursor_pointer()
+                                            .hover(|s| s.text_color(rgb(TEXT)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if !this.collapsed_folders.insert(folder_key.clone()) {
+                                                    this.collapsed_folders.remove(&folder_key);
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(SharedString::from(label))
+                                            .into_any_element(),
+                                    );
+                                    row_id += 1;
+                                    if !collapsed {
+                                        for note in notes {
+                                            let is_active =
+                                                active_path.as_deref() == Some(note.path.as_str());
+                                            let open_path = note.path.clone();
+                                            let name = note
+                                                .path
+                                                .split('/')
+                                                .last()
+                                                .unwrap_or(&note.path)
+                                                .to_string();
+                                            items.push(
+                                                div()
+                                                    .id(("note", row_id))
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded_md()
+                                                    .bg(rgb(if is_active {
+                                                        BG_ACTIVE
+                                                    } else {
+                                                        BG_ELEV
+                                                    }))
+                                                    .text_color(rgb(if is_active {
+                                                        ACCENT
+                                                    } else {
+                                                        TEXT
+                                                    }))
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.open_note(&open_path);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(SharedString::from(name))
+                                                    .into_any_element(),
+                                            );
+                                            row_id += 1;
+                                        }
+                                    }
+                                }
+                                el.children(items)
+                            })
+                            .when(!self.tags.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .mt_3()
+                                        .child(SharedString::from(format!(
+                                            "TAGS ({})",
+                                            self.tags.len()
+                                        ))),
+                                )
+                                .child(div().flex().flex_wrap().gap_1().children(
+                                    self.tags.iter().take(24).enumerate().map(|(i, t)| {
+                                        let tag_query = t.tag.clone();
+                                        div()
+                                            .id(("tag", i))
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(rgb(0x3a3358))
+                                            .text_xs()
+                                            .text_color(rgb(TAG_COLOR))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(BG_HOVER)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.search_query = tag_query.clone();
+                                                this.focus_area = FocusArea::Search;
+                                                this.update_search();
+                                                cx.notify();
+                                            }))
+                                            .child(SharedString::from(format!(
+                                                "#{} {}",
+                                                t.tag, t.count
+                                            )))
+                                    }),
+                                ))
+                            }),
+                    ),
             )
-            // Main editor / preview pane
+            // Center editor / preview pane
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .h_full()
                     .flex()
                     .flex_col()
@@ -489,183 +954,259 @@ impl Render for GrapheneApp {
                         div()
                             .px_4()
                             .py_2()
-                            .bg(bg_elev)
+                            .bg(rgb(BG_ELEV))
                             .border_b_1()
-                            .border_color(border)
+                            .border_color(rgb(BORDER))
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(SharedString::from(note_header)))
                             .child(
                                 div()
                                     .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(SharedString::from(note_header))
+                                    .when(self.buffer.dirty, |el| {
+                                        el.child(div().text_color(rgb(WARN)).text_xs().child("●"))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
                                     .gap_2()
                                     .child(
                                         div()
-                                            .id("btn-mode")
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_md()
-                                            .bg(bg_hover)
+                                            .flex()
                                             .border_1()
-                                            .border_color(border)
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.preview_mode = !this.preview_mode;
+                                            .border_color(rgb(BORDER))
+                                            .rounded_md()
+                                            .overflow_hidden()
+                                            .child(mode_btn("m-edit", "Edit", self.view_mode == ViewMode::Edit).on_click(cx.listener(|this, _, _, cx| {
+                                                this.view_mode = ViewMode::Edit;
                                                 cx.notify();
-                                            }))
-                                            .child(if self.preview_mode { "Edit" } else { "Preview" }),
+                                            })))
+                                            .child(mode_btn("m-split", "Split", self.view_mode == ViewMode::Split).on_click(cx.listener(|this, _, _, cx| {
+                                                this.view_mode = ViewMode::Split;
+                                                cx.notify();
+                                            })))
+                                            .child(mode_btn("m-preview", "Preview", self.view_mode == ViewMode::Preview).on_click(cx.listener(|this, _, _, cx| {
+                                                this.view_mode = ViewMode::Preview;
+                                                cx.notify();
+                                            }))),
                                     )
                                     .child(
-                                        div()
-                                            .id("btn-save")
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_md()
-                                            .bg(bg_hover)
-                                            .border_1()
-                                            .border_color(border)
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                        action_btn("btn-save", "Save").on_click(cx.listener(
+                                            |this, _, _, cx| {
                                                 this.save_active_note();
                                                 cx.notify();
-                                            }))
-                                            .child("Save"),
+                                            },
+                                        )),
                                     ),
                             ),
                     )
                     .child(
                         div()
-                            .id("editor-body")
                             .flex_1()
-                            .p_5()
+                            .min_h_0()
                             .flex()
-                            .flex_col()
-                            .gap_1()
-                            .overflow_hidden()
-                            .cursor_text()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.focus_area = FocusArea::Editor;
-                                cx.notify();
-                            }))
-                            .children(self.buffer.lines.iter().enumerate().map(|(row_idx, line)| {
-                                if !self.preview_mode
-                                    && self.focus_area == FocusArea::Editor
-                                    && row_idx == self.buffer.row
-                                {
-                                    let (before, after) = self.buffer.split_active_line();
-                                    div()
-                                        .bg(rgb(0x181d28))
-                                        .px_1()
-                                        .rounded_sm()
-                                        .child(SharedString::from(format!("{before}|{after}")))
-                                } else {
-                                    let is_heading = line.starts_with('#');
-                                    div()
-                                        .px_1()
-                                        .text_color(if is_heading { accent } else { text })
-                                        .child(SharedString::from(if line.is_empty() {
-                                            " ".to_string()
-                                        } else {
-                                            line.clone()
-                                        }))
-                                }
-                            })),
+                            .flex_row()
+                            .when(self.view_mode != ViewMode::Preview, |el| {
+                                el.child(self.render_editor_pane(cx))
+                            })
+                            .when(self.view_mode == ViewMode::Split, |el| {
+                                el.child(div().w(px(1.)).h_full().bg(rgb(BORDER)))
+                            })
+                            .when(self.view_mode != ViewMode::Edit, |el| {
+                                el.child(self.render_preview_pane(cx))
+                            }),
                     )
                     .child(
                         div()
                             .px_3()
                             .py_1()
-                            .bg(bg_elev)
+                            .bg(rgb(BG_ELEV))
                             .border_t_1()
-                            .border_color(border)
+                            .border_color(rgb(BORDER))
                             .text_xs()
-                            .text_color(muted)
+                            .text_color(rgb(MUTED))
                             .child(SharedString::from(self.status.clone())),
                     ),
             )
             // Right backlinks & outgoing links panel
             .child(
                 div()
-                    .w(px(220.))
+                    .w(px(230.))
                     .h_full()
-                    .bg(bg_elev)
+                    .bg(rgb(BG_ELEV))
                     .border_l_1()
-                    .border_color(border)
+                    .border_color(rgb(BORDER))
                     .flex()
                     .flex_col()
                     .p_3()
-                    .gap_2()
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(SharedString::from(format!("BACKLINKS ({})", backlinks.len()))),
-                    )
-                    .children(backlinks.into_iter().enumerate().map(|(idx, b)| {
-                        let target = b.note_path.clone();
-                        div()
-                            .id(("backlink", idx))
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_note(&target);
-                                cx.notify();
+                            .id("links-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(SharedString::from(format!(
+                                        "BACKLINKS ({})",
+                                        backlinks.len()
+                                    ))),
+                            )
+                            .when(backlinks.is_empty(), |el| {
+                                el.child(div().text_xs().text_color(rgb(0x5b6274)).child("None yet"))
+                            })
+                            .children(backlinks.into_iter().enumerate().map(|(idx, b)| {
+                                let target = b.note_path.clone();
+                                div()
+                                    .id(("backlink", idx))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_note(&target);
+                                        cx.notify();
+                                    }))
+                                    .child(SharedString::from(format!("← {}", b.note_path)))
                             }))
-                            .child(SharedString::from(format!("← {}", b.note_path)))
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .mt_2()
-                            .child(SharedString::from(format!("OUTGOING ({})", outgoing.len()))),
-                    )
-                    .children(outgoing.into_iter().enumerate().map(|(idx, o)| {
-                        let target = o.target_raw.clone();
-                        let color = if o.target_path.is_some() { text } else { muted };
-                        div()
-                            .id(("outlink", idx))
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .text_color(color)
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_wiki_link(&target);
-                                cx.notify();
-                            }))
-                            .child(SharedString::from(format!("→ [[{}]]", o.target_raw)))
-                    })),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .mt_3()
+                                    .child(SharedString::from(format!(
+                                        "OUTGOING ({})",
+                                        outgoing.len()
+                                    ))),
+                            )
+                            .when(outgoing.is_empty(), |el| {
+                                el.child(div().text_xs().text_color(rgb(0x5b6274)).child("None yet"))
+                            })
+                            .children(outgoing.into_iter().enumerate().map(|(idx, o)| {
+                                let target = o.target_raw.clone();
+                                let color = if o.target_path.is_some() { TEXT } else { MUTED };
+                                div()
+                                    .id(("outlink", idx))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .text_color(rgb(color))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_wiki_link(&target);
+                                        cx.notify();
+                                    }))
+                                    .child(SharedString::from(format!("→ [[{}]]", o.target_raw)))
+                            })),
+                    ),
             )
+    }
+}
+
+fn action_btn(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .bg(rgb(BG_HOVER))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .text_xs()
+        .cursor_pointer()
+        .hover(|s| s.border_color(rgb(ACCENT)))
+        .child(label)
+}
+
+fn mode_btn(id: &'static str, label: &'static str, active: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px_2()
+        .py_1()
+        .text_xs()
+        .bg(rgb(if active { BG_ACTIVE } else { BG_ELEV }))
+        .text_color(rgb(if active { ACCENT } else { MUTED }))
+        .cursor_pointer()
+        .hover(|s| s.text_color(rgb(TEXT)))
+        .child(label)
+}
+
+fn last_vault_file() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("gph").join("gpui-last-vault.txt"))
+}
+
+fn load_last_vault_path() -> Option<PathBuf> {
+    let path = last_vault_file()?;
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        let p = PathBuf::from(trimmed);
+        p.is_dir().then_some(p)
+    }
+}
+
+fn save_last_vault_path(root: &Path) {
+    if let Some(file) = last_vault_file() {
+        if let Some(parent) = file.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(file, root.to_string_lossy().as_bytes());
     }
 }
 
 fn resolve_startup_vault() -> anyhow::Result<Vault> {
     if let Some(arg) = env::args().nth(1) {
         let p = PathBuf::from(arg);
-        if p.join(".gph").is_dir() {
-            return Vault::open(p);
-        }
-        return Vault::init(p);
+        let vault = if p.join(".gph").is_dir() {
+            Vault::open(p)?
+        } else {
+            Vault::init(p)?
+        };
+        save_last_vault_path(vault.root());
+        return Ok(vault);
     }
-    Vault::discover(".").or_else(|_| {
-        let fallback = PathBuf::from("graphene-vault");
-        Vault::init(fallback)
-    })
+    if let Ok(vault) = Vault::discover(".") {
+        save_last_vault_path(vault.root());
+        return Ok(vault);
+    }
+    if let Some(last) = load_last_vault_path() {
+        if let Ok(vault) = Vault::open(last) {
+            return Ok(vault);
+        }
+    }
+    let fallback = PathBuf::from("graphene-vault");
+    Vault::init(fallback)
 }
 
 fn main() -> anyhow::Result<()> {
     let vault = resolve_startup_vault()?;
 
     gpui_platform::application().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1220.), px(800.)), cx);
+        let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
         let vault_clone = vault.clone();
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(820.), px(540.))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(SharedString::from("Graphene")),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
             move |_, cx| {
