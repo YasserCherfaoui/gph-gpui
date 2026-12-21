@@ -1,0 +1,17 @@
+[package]
+name = "gph-gpui"
+version = "0.1.0"
+edition = "2021"
+description = "Graphene (gph) pure-Rust, zero-WebView GPU-accelerated native desktop app (GPUI)"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }
+gph-core = { path = "../gph/crates/gph-core" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
