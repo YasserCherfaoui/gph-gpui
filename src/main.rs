@@ -18,7 +18,8 @@ use gpui::{
 };
 use gph_core::index::IndexedNote;
 use gph_core::{
-    build_tag_tree, extract_headings, linkify_mention, parse_hex_color, Bookmarks, Index,
+    build_tag_tree, extract_headings, linkify_mention, list_templates, load_and_render_template,
+    parse_frontmatter_properties, parse_hex_color, remove_frontmatter_property, Bookmarks, Index,
     MentionHit, NoteLinks, SearchHit, TagCount, ThemeConfig, ThemeMode, Vault,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
@@ -1997,9 +1998,11 @@ impl Render for GrapheneApp {
         } else {
             Vec::new()
         };
-        let parsed_fm = active_path
+        let parsed_props = active_path
             .as_deref()
-            .and_then(|p| gph_core::parse_note(p, &self.buffer.to_markdown()).frontmatter);
+            .map(|_| parse_frontmatter_properties(&self.buffer.to_markdown()).0)
+            .unwrap_or_default();
+        let vault_templates = list_templates(&self.vault).unwrap_or_default();
         let grouped = self.grouped_notes();
         let has_query = !self.search_query.trim().is_empty();
 
@@ -2482,6 +2485,59 @@ impl Render for GrapheneApp {
                                 }
                                 el.children(items)
                             })
+                            .when(!vault_templates.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .mt_3()
+                                        .child(SharedString::from(format!(
+                                            "TEMPLATES ({})",
+                                            vault_templates.len()
+                                        ))),
+                                )
+                                .children(vault_templates.into_iter().enumerate().map(|(ti, tpl)| {
+                                    let tpl_path = tpl.path.clone();
+                                    let tpl_name = tpl.name.clone();
+                                    let tpl_label = format!("◫ {}", tpl.name);
+                                    div()
+                                        .id(("tpl-item", ti))
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .text_xs()
+                                        .text_color(rgb(pal.text))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(pal.bg_hover)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let title = this
+                                                .active_path
+                                                .as_deref()
+                                                .and_then(|p| Path::new(p).file_stem())
+                                                .and_then(|s| s.to_str())
+                                                .unwrap_or("Untitled")
+                                                .to_string();
+                                            match load_and_render_template(
+                                                &this.vault,
+                                                &tpl_path,
+                                                &title,
+                                            ) {
+                                                Ok(rendered) => {
+                                                    this.buffer.insert_str(&rendered);
+                                                    this.mark_edited();
+                                                    this.status = format!(
+                                                        "Inserted template {tpl_name}"
+                                                    );
+                                                }
+                                                Err(err) => {
+                                                    this.status = format!("Template error: {err}");
+                                                }
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(SharedString::from(tpl_label))
+                                }))
+                            })
                             .when(!self.bookmarks.notes.is_empty(), |el| {
                                 el.child(
                                     div()
@@ -2706,27 +2762,71 @@ impl Render for GrapheneApp {
                                     ),
                             ),
                     )
-                    .when_some(parsed_fm, |el, fm| {
-                        el.when(fm.title.is_some() || !fm.tags.is_empty(), |bar| {
-                            let mut parts = Vec::new();
-                            if let Some(t) = fm.title {
-                                parts.push(format!("title: {t}"));
-                            }
-                            if !fm.tags.is_empty() {
-                                parts.push(format!("tags: {}", fm.tags.join(", ")));
-                            }
-                            bar.child(
-                                div()
-                                    .px_4()
-                                    .py_1()
-                                    .bg(rgb(pal.bg_elev))
-                                    .border_b_1()
-                                    .border_color(rgb(pal.border))
-                                    .text_xs()
-                                    .text_color(rgb(pal.muted))
-                                    .child(SharedString::from(parts.join("   |   "))),
-                            )
-                        })
+                    .when(!parsed_props.is_empty(), |bar| {
+                        bar.child(
+                            div()
+                                .px_4()
+                                .py_1p5()
+                                .bg(rgb(pal.bg_elev))
+                                .border_b_1()
+                                .border_color(rgb(pal.border))
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(pal.muted))
+                                        .mr_1()
+                                        .child("PROPERTIES"),
+                                )
+                                .children(parsed_props.into_iter().enumerate().map(|(pi, prop)| {
+                                    let rm_key = prop.key.clone();
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgb(pal.bg))
+                                        .border_1()
+                                        .border_color(rgb(pal.border))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .text_color(rgb(pal.tag))
+                                                .child(SharedString::from(format!("{}:", prop.key))),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(rgb(pal.text))
+                                                .child(SharedString::from(prop.value)),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("prop-rm", pi))
+                                                .text_color(rgb(pal.muted))
+                                                .cursor_pointer()
+                                                .hover(|s| s.text_color(rgb(0xf87171)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let cur = this.buffer.to_markdown();
+                                                    let updated =
+                                                        remove_frontmatter_property(&cur, &rm_key);
+                                                    this.buffer =
+                                                        EditorBuffer::from_markdown(&updated);
+                                                    this.mark_edited();
+                                                    this.save_active_note();
+                                                    this.status = format!("Removed property {rm_key}");
+                                                    cx.notify();
+                                                }))
+                                                .child("×"),
+                                        )
+                                })),
+                        )
                     })
                     .child(
                         div()
