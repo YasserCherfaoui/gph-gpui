@@ -20,9 +20,9 @@ use gph_core::index::IndexedNote;
 use gph_core::{
     build_tag_tree, classify_embed, extract_headings, linkify_mention, list_templates,
     load_and_render_template, parse_frontmatter_properties, parse_hex_color,
-    remove_frontmatter_property, render_graph_svg, resolve_embed_path, resolve_transclusion,
-    Bookmarks, EmbedKind, Index, MentionHit, NoteLinks, SearchHit, TagCount, ThemeConfig,
-    ThemeMode, Vault,
+    remove_frontmatter_property, render_canvas_svg, render_graph_svg, resolve_embed_path,
+    resolve_transclusion, Bookmarks, CanvasFile, EmbedKind, Index, MentionHit, NoteLinks,
+    SearchHit, TagCount, ThemeConfig, ThemeMode, Vault,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use preview::{parse_preview_blocks, InlineSpan, PreviewBlock};
@@ -2427,6 +2427,7 @@ impl Render for GrapheneApp {
             .map(|_| parse_frontmatter_properties(&self.buffer.to_markdown()).0)
             .unwrap_or_default();
         let vault_templates = list_templates(&self.vault).unwrap_or_default();
+        let vault_canvases = self.vault.scan_canvases().unwrap_or_default();
         let grouped = self.grouped_notes();
         let has_query = !self.search_query.trim().is_empty();
 
@@ -2923,6 +2924,91 @@ impl Render for GrapheneApp {
                                     }
                                 }
                                 el.children(items)
+                            })
+                            .when(!vault_canvases.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .mt_3()
+                                        .child(SharedString::from(format!(
+                                            "CANVASES ({})",
+                                            vault_canvases.len()
+                                        ))),
+                                )
+                                .children(vault_canvases.into_iter().enumerate().map(|(ci, c)| {
+                                    let cpath = c.path.clone();
+                                    let cname = Path::new(&c.path)
+                                        .file_stem()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or(&c.path)
+                                        .to_string();
+                                    let bg_hex = format!(
+                                        "#{:06x}",
+                                        if self.dark_mode { CODE_BG } else { 0xf4f6fa }
+                                    );
+                                    let card_hex = format!("#{:06x}", pal.bg_elev);
+                                    let border_hex = format!("#{:06x}", pal.accent);
+                                    let text_hex = format!("#{:06x}", pal.text);
+                                    let accent_hex = format!("#{:06x}", pal.accent_bright);
+                                    let muted_hex = format!("#{:06x}", pal.muted);
+                                    div()
+                                        .id(("canvas-item", ci))
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .text_xs()
+                                        .text_color(rgb(pal.text))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(pal.bg_hover)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            match this.vault.read_note(&cpath) {
+                                                Ok(raw) => match CanvasFile::from_json(&raw) {
+                                                    Ok(canvas) => {
+                                                        let svg = render_canvas_svg(
+                                                            &canvas,
+                                                            &bg_hex,
+                                                            &card_hex,
+                                                            &border_hex,
+                                                            &text_hex,
+                                                            &accent_hex,
+                                                            &muted_hex,
+                                                        );
+                                                        let (base_width, base_height) =
+                                                            parse_svg_dims(&svg);
+                                                        this.mermaid_modal =
+                                                            Some(MermaidModalState {
+                                                                title: format!(
+                                                                    "canvas · {cpath} ({} nodes, {} edges)",
+                                                                    canvas.nodes.len(),
+                                                                    canvas.edges.len()
+                                                                ),
+                                                                source: raw,
+                                                                svg_bytes: svg.into_bytes(),
+                                                                base_width,
+                                                                base_height,
+                                                                zoom: 1.0,
+                                                                pan_x: 0.0,
+                                                                pan_y: 0.0,
+                                                                is_panning: false,
+                                                                last_pan_pos: None,
+                                                                show_source: false,
+                                                            });
+                                                    }
+                                                    Err(err) => {
+                                                        this.status =
+                                                            format!("Canvas parse error: {err}");
+                                                    }
+                                                },
+                                                Err(err) => {
+                                                    this.status =
+                                                        format!("Canvas read error: {err}");
+                                                }
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(SharedString::from(format!("⬡ {cname}")))
+                                }))
                             })
                             .when(!vault_templates.is_empty(), |el| {
                                 el.child(
