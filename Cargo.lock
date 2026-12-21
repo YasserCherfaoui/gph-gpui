@@ -1574,11 +1574,16 @@ dependencies = [
  "anyhow",
  "dirs",
  "gph-core",
+ "gph-mermaid",
  "gpui",
  "gpui_platform",
  "notify",
  "pulldown-cmark",
 ]
+
+[[package]]
+name = "gph-mermaid"
+version = "0.1.0"
 
 [[package]]
 name = "gpu-allocator"

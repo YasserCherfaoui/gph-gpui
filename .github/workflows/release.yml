@@ -33,6 +33,10 @@ jobs:
         with:
           repository: YasserCherfaoui/gph
           path: gph
+      - uses: actions/checkout@v5
+        with:
+          repository: YasserCherfaoui/gph-mermaid
+          path: gph-mermaid
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
