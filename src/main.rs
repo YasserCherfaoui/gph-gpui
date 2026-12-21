@@ -674,6 +674,36 @@ impl GrapheneApp {
         }
     }
 
+    fn toggle_task_checkbox(&mut self, match_text: &str, currently_checked: bool) {
+        let old_marker = if currently_checked { "[x]" } else { "[ ]" };
+        let old_marker_upper = if currently_checked { "[X]" } else { "[ ]" };
+        let new_marker = if currently_checked { "[ ]" } else { "[x]" };
+        for line in &mut self.buffer.lines {
+            let trimmed = line.trim_start();
+            let is_task = trimmed.starts_with("- ")
+                || trimmed.starts_with("* ")
+                || trimmed.starts_with("+ ");
+            if !is_task {
+                continue;
+            }
+            if !match_text.is_empty() && !line.contains(match_text) {
+                continue;
+            }
+            if let Some(pos) = line.find(old_marker) {
+                line.replace_range(pos..pos + 3, new_marker);
+                self.mark_edited();
+                self.save_active_note();
+                return;
+            }
+            if let Some(pos) = line.find(old_marker_upper) {
+                line.replace_range(pos..pos + 3, new_marker);
+                self.mark_edited();
+                self.save_active_note();
+                return;
+            }
+        }
+    }
+
     fn delete_active_note(&mut self) {
         let Some(target) = self.active_path.clone() else {
             return;
@@ -1663,6 +1693,166 @@ impl GrapheneApp {
                         .child(SharedString::from(text))
                         .into_any_element()
                 }
+                PreviewBlock::Callout { kind, title, body } => {
+                    let (accent_col, icon) = match kind.as_str() {
+                        "TIP" | "HINT" => (0x34d399_u32, "💡"),
+                        "WARNING" | "CAUTION" => (0xfbbf24_u32, "⚠"),
+                        "IMPORTANT" => (0xa78bfa_u32, "❗"),
+                        "DANGER" | "ERROR" | "BUG" => (0xf87171_u32, "🔥"),
+                        _ => (0x60a5fa_u32, "ℹ"),
+                    };
+                    div()
+                        .p_3()
+                        .rounded_md()
+                        .bg(rgb(pal.bg_elev))
+                        .border_l_4()
+                        .border_color(rgb(accent_col))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(accent_col))
+                                .child(SharedString::from(format!("{icon} {title}"))),
+                        )
+                        .when(!body.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(pal.text))
+                                    .child(SharedString::from(body)),
+                            )
+                        })
+                        .into_any_element()
+                }
+                PreviewBlock::MathBlock { expr } => div()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(pal.bg_elev))
+                    .border_1()
+                    .border_color(rgb(pal.border))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_xs().text_color(rgb(pal.tag)).child("math"))
+                    .child(
+                        div()
+                            .font_family("Menlo")
+                            .text_sm()
+                            .text_color(rgb(pal.text))
+                            .child(SharedString::from(expr)),
+                    )
+                    .into_any_element(),
+                PreviewBlock::Table { headers, rows } => div()
+                    .w_full()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(pal.border))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .when(!headers.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .bg(rgb(pal.bg_elev))
+                                .border_b_1()
+                                .border_color(rgb(pal.border))
+                                .children(headers.into_iter().map(|h| {
+                                    div()
+                                        .flex_1()
+                                        .px_3()
+                                        .py_1p5()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(pal.text))
+                                        .child(SharedString::from(h))
+                                })),
+                        )
+                    })
+                    .children(rows.into_iter().enumerate().map(|(ri, row)| {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .bg(rgb(if ri % 2 == 1 {
+                                pal.bg_elev
+                            } else {
+                                pal.bg
+                            }))
+                            .when(ri > 0, |d| d.border_t_1().border_color(rgb(pal.border)))
+                            .children(row.into_iter().map(|cell| {
+                                div()
+                                    .flex_1()
+                                    .px_3()
+                                    .py_1p5()
+                                    .text_xs()
+                                    .text_color(rgb(pal.text))
+                                    .child(SharedString::from(cell))
+                            }))
+                    }))
+                    .into_any_element(),
+                PreviewBlock::TaskItem {
+                    checked,
+                    match_text,
+                    spans,
+                } => {
+                    let toggle_text = match_text.clone();
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .pl_2()
+                        .child(
+                            div()
+                                .id(("task-cb", idx))
+                                .px_1()
+                                .rounded_sm()
+                                .text_color(rgb(if checked { 0x34d399 } else { pal.muted }))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(pal.bg_hover)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_task_checkbox(&toggle_text, checked);
+                                    cx.notify();
+                                }))
+                                .child(if checked { "☑" } else { "☐" }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1()
+                                .when(checked, |d| d.text_color(rgb(pal.muted)))
+                                .children(render_inline_spans(spans, idx * 1000, cx)),
+                        )
+                        .into_any_element()
+                }
+                PreviewBlock::FootnoteDef { label, text } => div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(rgb(pal.muted))
+                    .border_t_1()
+                    .border_color(rgb(pal.border))
+                    .pt_1()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(pal.tag))
+                            .child(SharedString::from(format!("[{label}]"))),
+                    )
+                    .child(SharedString::from(text))
+                    .into_any_element(),
                 PreviewBlock::ListItem {
                     ordered,
                     index,
@@ -1736,6 +1926,14 @@ fn render_inline_spans(
                 .text_xs()
                 .text_color(rgb(TAG_COLOR))
                 .child(SharedString::from(t))
+                .into_any_element(),
+            InlineSpan::FootnoteRef(label) => div()
+                .px_1()
+                .rounded_sm()
+                .bg(rgb(BG_ACTIVE))
+                .text_xs()
+                .text_color(rgb(TAG_COLOR))
+                .child(SharedString::from(format!("[{label}]")))
                 .into_any_element(),
             InlineSpan::WikiLink { target, label } => {
                 let open_target = target.clone();
