@@ -1250,9 +1250,81 @@ impl GrapheneApp {
                     return;
                 }
                 "v" if self.focus_area == FocusArea::Editor => {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                        self.buffer.insert_str(&text);
-                        self.status = "Pasted from clipboard".to_string();
+                    if let Some(item) = cx.read_from_clipboard() {
+                        let mut handled = false;
+                        for entry in item.entries() {
+                            match entry {
+                                gpui::ClipboardEntry::Image(img) => {
+                                    let ext = match img.format {
+                                        ImageFormat::Jpeg => "jpg",
+                                        ImageFormat::Gif => "gif",
+                                        ImageFormat::Webp => "webp",
+                                        ImageFormat::Bmp => "bmp",
+                                        ImageFormat::Svg => "svg",
+                                        _ => "png",
+                                    };
+                                    let ts = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_secs())
+                                        .unwrap_or(0);
+                                    let name = format!("paste-{ts}.{ext}");
+                                    match self.vault.save_attachment(&img.bytes, &name) {
+                                        Ok(rel) => {
+                                            self.buffer.insert_str(&format!("![[{rel}]]\n"));
+                                            self.mark_edited();
+                                            self.save_active_note();
+                                            self.status = format!("Pasted image → {rel}");
+                                        }
+                                        Err(err) => {
+                                            self.status = format!("Image paste error: {err}");
+                                        }
+                                    }
+                                    handled = true;
+                                    break;
+                                }
+                                gpui::ClipboardEntry::ExternalPaths(paths) => {
+                                    for p in paths.paths() {
+                                        let is_img = p
+                                            .extension()
+                                            .and_then(|e| e.to_str())
+                                            .is_some_and(|e| {
+                                                matches!(
+                                                    e.to_ascii_lowercase().as_str(),
+                                                    "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp"
+                                                )
+                                            });
+                                        if is_img {
+                                            if let Ok(bytes) = fs::read(p) {
+                                                let name = p
+                                                    .file_name()
+                                                    .and_then(|n| n.to_str())
+                                                    .unwrap_or("image.png");
+                                                if let Ok(rel) =
+                                                    self.vault.save_attachment(&bytes, name)
+                                                {
+                                                    self.buffer
+                                                        .insert_str(&format!("![[{rel}]]\n"));
+                                                    self.mark_edited();
+                                                    self.save_active_note();
+                                                    self.status = format!("Embedded image → {rel}");
+                                                    handled = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if handled {
+                                        break;
+                                    }
+                                }
+                                gpui::ClipboardEntry::String(_) => {}
+                            }
+                        }
+                        if !handled {
+                            if let Some(text) = item.text() {
+                                self.buffer.insert_str(&text);
+                                self.status = "Pasted from clipboard".to_string();
+                            }
+                        }
                     }
                     cx.notify();
                     return;
