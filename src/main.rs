@@ -1,5 +1,6 @@
 mod editor;
 mod editor_element;
+mod ime;
 mod preview;
 
 use std::collections::{BTreeMap, HashSet};
@@ -278,6 +279,7 @@ struct GrapheneApp {
     font_size: f32,
     confirm_delete: bool,
     is_selecting_text: bool,
+    ime_marked_range: Option<std::ops::Range<usize>>,
     editor_layout_cache: editor_element::EditorLayoutCache,
     ac_selected: usize,
     last_edit_at: Option<Instant>,
@@ -369,6 +371,7 @@ impl GrapheneApp {
             font_size,
             confirm_delete: false,
             is_selecting_text: false,
+            ime_marked_range: None,
             editor_layout_cache: editor_element::EditorLayoutCache::new(),
             ac_selected: 0,
             last_edit_at: None,
@@ -1498,15 +1501,29 @@ impl GrapheneApp {
                 }
                 match ks.key.as_str() {
                     "left" => {
+                        let rtl = is_rtl_line(&self.buffer.lines[self.buffer.cursor.row]);
                         if alt {
-                            self.buffer.move_word_left(shift);
+                            if rtl {
+                                self.buffer.move_word_right(shift);
+                            } else {
+                                self.buffer.move_word_left(shift);
+                            }
+                        } else if rtl {
+                            self.buffer.move_right(shift);
                         } else {
                             self.buffer.move_left(shift);
                         }
                     }
                     "right" => {
+                        let rtl = is_rtl_line(&self.buffer.lines[self.buffer.cursor.row]);
                         if alt {
-                            self.buffer.move_word_right(shift);
+                            if rtl {
+                                self.buffer.move_word_left(shift);
+                            } else {
+                                self.buffer.move_word_right(shift);
+                            }
+                        } else if rtl {
+                            self.buffer.move_left(shift);
                         } else {
                             self.buffer.move_right(shift);
                         }
