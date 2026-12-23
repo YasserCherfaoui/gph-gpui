@@ -4,7 +4,7 @@ use gpui::{
     point, px, size, Bounds, Context, EntityInputHandler, Pixels, Point, UTF16Selection, Window,
 };
 
-use crate::GrapheneApp;
+use crate::app::GrapheneApp;
 
 /// Convert a full-document UTF-16 offset into `(row, char_col)`.
 pub fn utf16_offset_to_pos(lines: &[String], offset: usize) -> (usize, usize) {
