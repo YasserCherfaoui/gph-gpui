@@ -200,6 +200,7 @@ enum SortMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
     Edit,
+    LivePreview,
     Split,
     Preview,
 }
@@ -241,6 +242,7 @@ struct GrapheneApp {
     bookmarks: Bookmarks,
     collapsed_folders: HashSet<String>,
     active_path: Option<String>,
+    pinned_split_path: Option<String>,
     open_tabs: Vec<String>,
     history_back: Vec<String>,
     history_forward: Vec<String>,
@@ -331,6 +333,7 @@ impl GrapheneApp {
             bookmarks,
             collapsed_folders: HashSet::new(),
             active_path: None,
+            pinned_split_path: None,
             open_tabs: Vec::new(),
             history_back: Vec::new(),
             history_forward: Vec::new(),
@@ -733,8 +736,11 @@ impl GrapheneApp {
             ("left", "Toggle Left Sidebar", ""),
             ("right", "Toggle Right Panel", ""),
             ("edit", "Switch to Edit Mode", ""),
+            ("live", "Switch to Live Preview Mode", ""),
             ("split", "Switch to Split Mode", ""),
             ("preview", "Switch to Preview Mode", ""),
+            ("pin-split", "Pin Active Note to Right Split", ""),
+            ("unpin-split", "Close Right Split Note", ""),
         ];
         let q = self.palette_query.trim().to_lowercase();
         all.iter()
@@ -787,8 +793,18 @@ impl GrapheneApp {
                 self.save_workspace_state();
             }
             "edit" => self.view_mode = ViewMode::Edit,
+            "live" => self.view_mode = ViewMode::LivePreview,
             "split" => self.view_mode = ViewMode::Split,
             "preview" => self.view_mode = ViewMode::Preview,
+            "pin-split" => {
+                if self.active_path.is_some() {
+                    self.pinned_split_path = self.active_path.clone();
+                    self.view_mode = ViewMode::Split;
+                }
+            }
+            "unpin-split" => {
+                self.pinned_split_path = None;
+            }
             _ => {}
         }
     }
@@ -1646,19 +1662,92 @@ impl GrapheneApp {
                     },
                 );
 
-                let content_el = editor_element::EditorLineElement {
-                    row: row_idx,
-                    text: line.clone(),
-                    font_family: mono_family,
-                    font_size: px(self.font_size),
-                    line_height: line_height_px,
-                    text_color: color,
-                    selection_color: 0x2a4a82,
-                    cursor_color: pal.accent,
-                    selection: row_selection,
-                    cursor_col,
-                    rtl,
-                    cache: self.editor_layout_cache.clone(),
+                let is_live_rendered = self.view_mode == ViewMode::LivePreview
+                    && !is_active
+                    && row_selection.is_none();
+
+                let content_el: gpui::AnyElement = if is_live_rendered {
+                    let t = line.trim_start();
+                    let hashes = t.bytes().take_while(|&b| b == b'#').count();
+                    if (1..=6).contains(&hashes) && t[hashes..].starts_with(' ') {
+                        let txt = t[hashes..].trim().to_string();
+                        let sz = match hashes {
+                            1 => self.font_size * 1.45,
+                            2 => self.font_size * 1.25,
+                            _ => self.font_size * 1.1,
+                        };
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_size(px(sz))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(if hashes <= 2 { pal.text } else { pal.accent }))
+                            .child(SharedString::from(txt))
+                            .into_any_element()
+                    } else if let Some(q) = t.strip_prefix("> ") {
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .pl_3()
+                            .border_l_2()
+                            .border_color(rgb(pal.accent))
+                            .text_color(rgb(QUOTE_COLOR))
+                            .child(SharedString::from(q.to_string()))
+                            .into_any_element()
+                    } else if t == "---" || t == "***" {
+                        div()
+                            .w_full()
+                            .h(px(1.))
+                            .my_2()
+                            .bg(rgb(pal.border))
+                            .into_any_element()
+                    } else if let Some(rest) = t.strip_prefix("- [x] ").or_else(|| t.strip_prefix("- [X] ")) {
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_color(rgb(pal.muted))
+                            .child(SharedString::from(format!("☑  {rest}")))
+                            .into_any_element()
+                    } else if let Some(rest) = t.strip_prefix("- [ ] ") {
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_color(rgb(pal.text))
+                            .child(SharedString::from(format!("☐  {rest}")))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_color(rgb(color))
+                            .child(SharedString::from(if line.is_empty() {
+                                " ".to_string()
+                            } else {
+                                line.clone()
+                            }))
+                            .into_any_element()
+                    }
+                } else {
+                    editor_element::EditorLineElement {
+                        row: row_idx,
+                        text: line.clone(),
+                        font_family: mono_family,
+                        font_size: px(self.font_size),
+                        line_height: line_height_px,
+                        text_color: color,
+                        selection_color: 0x2a4a82,
+                        cursor_color: pal.accent,
+                        selection: row_selection,
+                        cursor_col,
+                        rtl,
+                        cache: self.editor_layout_cache.clone(),
+                    }
+                    .into_any_element()
                 };
 
                 div()
@@ -3344,6 +3433,10 @@ impl Render for GrapheneApp {
                                                 this.view_mode = ViewMode::Edit;
                                                 cx.notify();
                                             })))
+                                            .child(mode_btn("m-live", "Live", self.view_mode == ViewMode::LivePreview).on_click(cx.listener(|this, _, _, cx| {
+                                                this.view_mode = ViewMode::LivePreview;
+                                                cx.notify();
+                                            })))
                                             .child(mode_btn("m-split", "Split", self.view_mode == ViewMode::Split).on_click(cx.listener(|this, _, _, cx| {
                                                 this.view_mode = ViewMode::Split;
                                                 cx.notify();
@@ -3475,9 +3568,126 @@ impl Render for GrapheneApp {
                             .when(self.view_mode == ViewMode::Split, |el| {
                                 el.child(div().w(px(1.)).h_full().bg(rgb(BORDER)))
                             })
-                            .when(self.view_mode != ViewMode::Edit, |el| {
-                                el.child(self.render_preview_pane(cx))
-                            }),
+                            .when(
+                                self.view_mode == ViewMode::Preview
+                                    || self.view_mode == ViewMode::Split,
+                                |el| {
+                                    if self.view_mode == ViewMode::Split {
+                                        if let Some(sec_path) = self.pinned_split_path.clone() {
+                                            if let Ok(sec_raw) = self.vault.read_note(&sec_path) {
+                                                let sec_label = sec_path.clone();
+                                                let sec_blocks = parse_preview_blocks(&sec_raw);
+                                                return el.child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_h_0()
+                                                        .min_w_0()
+                                                        .h_full()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .bg(rgb(pal.bg))
+                                                        .child(
+                                                            div()
+                                                                .px_4()
+                                                                .py_1()
+                                                                .bg(rgb(pal.bg_elev))
+                                                                .border_b_1()
+                                                                .border_color(rgb(pal.border))
+                                                                .flex()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .text_xs()
+                                                                .text_color(rgb(pal.muted))
+                                                                .child(SharedString::from(format!(
+                                                                    "Split: {sec_label}"
+                                                                )))
+                                                                .child(
+                                                                    div()
+                                                                        .id("unpin-split-btn")
+                                                                        .cursor_pointer()
+                                                                        .hover(|s| {
+                                                                            s.text_color(rgb(pal.text))
+                                                                        })
+                                                                        .on_click(cx.listener(
+                                                                            |this, _, _, cx| {
+                                                                                this.pinned_split_path =
+                                                                                    None;
+                                                                                cx.notify();
+                                                                            },
+                                                                        ))
+                                                                        .child("×"),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("split-sec-scroll")
+                                                                .flex_1()
+                                                                .min_h_0()
+                                                                .overflow_y_scroll()
+                                                                .p_6()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap_2()
+                                                                .children(
+                                                                    sec_blocks.into_iter().map(
+                                                                        |b| match b {
+                                                                            PreviewBlock::Heading {
+                                                                                text,
+                                                                                ..
+                                                                            } => div()
+                                                                                .font_weight(
+                                                                                    FontWeight::BOLD,
+                                                                                )
+                                                                                .text_color(rgb(
+                                                                                    pal.text,
+                                                                                ))
+                                                                                .child(
+                                                                                    SharedString::from(
+                                                                                        text,
+                                                                                    ),
+                                                                                ),
+                                                                            PreviewBlock::Paragraph {
+                                                                                spans,
+                                                                            } => div()
+                                                                                .whitespace_normal()
+                                                                                .text_color(rgb(
+                                                                                    pal.text,
+                                                                                ))
+                                                                                .child(
+                                                                                    SharedString::from(
+                                                                                        preview::spans_to_plain(&spans),
+                                                                                    ),
+                                                                                ),
+                                                                            PreviewBlock::CodeBlock {
+                                                                                text,
+                                                                                ..
+                                                                            } => div()
+                                                                                .p_2()
+                                                                                .rounded_md()
+                                                                                .bg(rgb(CODE_BG))
+                                                                                .font_family("Menlo")
+                                                                                .text_xs()
+                                                                                .text_color(rgb(
+                                                                                    pal.text,
+                                                                                ))
+                                                                                .child(
+                                                                                    SharedString::from(
+                                                                                        text,
+                                                                                    ),
+                                                                                ),
+                                                                            _ => div(),
+                                                                        },
+                                                                    ),
+                                                                ),
+                                                        ),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    el.child(self.render_preview_pane(cx))
+                                },
+                            ),
                     )
                     .child(
                         div()
