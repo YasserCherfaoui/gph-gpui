@@ -99,7 +99,28 @@ pub fn parse_preview_blocks(markdown: &str) -> Vec<PreviewBlock> {
         if buf.is_empty() {
             return;
         }
-        let spans = expand_wiki_links(std::mem::take(buf));
+        let raw_spans = std::mem::take(buf);
+        if !quoted {
+            let raw_plain = spans_to_plain(&raw_spans);
+            let raw_trimmed = raw_plain.trim();
+            if raw_trimmed.starts_with("$$")
+                && raw_trimmed.ends_with("$$")
+                && raw_trimmed.len() >= 4
+            {
+                let expr = raw_trimmed[2..raw_trimmed.len() - 2].trim().to_string();
+                out.push(PreviewBlock::MathBlock { expr });
+                return;
+            }
+            if let Some((target, heading, alias)) = parse_standalone_embed(raw_trimmed) {
+                out.push(PreviewBlock::Embed {
+                    target,
+                    heading,
+                    alias,
+                });
+                return;
+            }
+        }
+        let spans = expand_wiki_links(raw_spans);
         if quoted {
             let text = spans_to_plain(&spans);
             let trimmed = text.trim();
@@ -113,20 +134,7 @@ pub fn parse_preview_blocks(markdown: &str) -> Vec<PreviewBlock> {
                 }
             }
         } else {
-            let plain = spans_to_plain(&spans);
-            let trimmed = plain.trim();
-            if trimmed.starts_with("$$") && trimmed.ends_with("$$") && trimmed.len() >= 4 {
-                let expr = trimmed[2..trimmed.len() - 2].trim().to_string();
-                out.push(PreviewBlock::MathBlock { expr });
-            } else if let Some((target, heading, alias)) = parse_standalone_embed(trimmed) {
-                out.push(PreviewBlock::Embed {
-                    target,
-                    heading,
-                    alias,
-                });
-            } else {
-                out.push(PreviewBlock::Paragraph { spans });
-            }
+            out.push(PreviewBlock::Paragraph { spans });
         }
     };
 
@@ -540,5 +548,21 @@ Text with note[^1].
         let blocks = parse_preview_blocks(md);
         assert!(matches!(&blocks[0], PreviewBlock::CodeBlock { lang, .. } if lang == "rust"));
         assert!(matches!(&blocks[1], PreviewBlock::Mermaid { .. }));
+    }
+
+    #[test]
+    fn parses_standalone_image_and_note_embeds_before_wikilinks() {
+        let md = "![[attachments/image-1.png]]\n\n![[Other Note#Plan|See Plan]]\n";
+        let blocks = parse_preview_blocks(md);
+        assert!(matches!(
+            &blocks[0],
+            PreviewBlock::Embed { target, heading: None, alias: None }
+            if target == "attachments/image-1.png"
+        ));
+        assert!(matches!(
+            &blocks[1],
+            PreviewBlock::Embed { target, heading: Some(h), alias: Some(a) }
+            if target == "Other Note" && h == "Plan" && a == "See Plan"
+        ));
     }
 }
