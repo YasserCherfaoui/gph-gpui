@@ -56,6 +56,25 @@ pub(crate) enum ViewMode {
     Preview,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResizeDrag {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ContextMenuTarget {
+    Note(String),
+    Editor,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ContextMenuState {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) target: ContextMenuTarget,
+}
+
 pub(crate) struct MermaidModalState {
     pub(crate) title: String,
     pub(crate) source: String,
@@ -114,6 +133,10 @@ pub struct GrapheneApp {
     pub(crate) dark_mode: bool,
     pub(crate) show_left: bool,
     pub(crate) show_right: bool,
+    pub(crate) left_width: f32,
+    pub(crate) right_width: f32,
+    pub(crate) resize_drag: Option<ResizeDrag>,
+    pub(crate) context_menu: Option<ContextMenuState>,
     pub(crate) font_size: f32,
     pub(crate) confirm_delete: bool,
     pub(crate) is_selecting_text: bool,
@@ -188,6 +211,10 @@ impl GrapheneApp {
             dark_mode,
             show_left: true,
             show_right: true,
+            left_width: 250.0,
+            right_width: 230.0,
+            resize_drag: None,
+            context_menu: None,
             font_size,
             confirm_delete: false,
             is_selecting_text: false,
@@ -527,10 +554,12 @@ impl GrapheneApp {
             None => "null".to_string(),
         };
         let json = format!(
-            "{{\n  \"open_tabs\": [{}],\n  \"active_path\": {active},\n  \"show_left\": {},\n  \"show_right\": {}\n}}\n",
+            "{{\n  \"open_tabs\": [{}],\n  \"active_path\": {active},\n  \"show_left\": {},\n  \"show_right\": {},\n  \"left_width\": {:.0},\n  \"right_width\": {:.0}\n}}\n",
             tabs.join(", "),
             self.show_left,
-            self.show_right
+            self.show_right,
+            self.left_width,
+            self.right_width
         );
         let _ = fs::write(path, json);
     }
@@ -545,6 +574,12 @@ impl GrapheneApp {
         }
         if raw.contains("\"show_right\": false") {
             self.show_right = false;
+        }
+        if let Some(lw) = parse_json_number(&raw, "\"left_width\": ") {
+            self.left_width = lw.clamp(170.0, 440.0);
+        }
+        if let Some(rw) = parse_json_number(&raw, "\"right_width\": ") {
+            self.right_width = rw.clamp(170.0, 420.0);
         }
         if let Some(start) = raw.find("\"open_tabs\": [") {
             let rest = &raw[start + 14..];
@@ -1676,6 +1711,80 @@ impl Render for GrapheneApp {
         div()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_action(cx.listener(|this, _: &crate::menu::NewNote, _, cx| {
+                this.new_note_title.clear();
+                this.focus_area = FocusArea::NewNote;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &crate::menu::DailyNote, _, cx| {
+                this.open_daily_note();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &crate::menu::OpenVault, _, cx| {
+                this.switch_vault_dialog(cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::menu::SaveNote, _, cx| {
+                this.save_active_note();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &crate::menu::FindInNote, _, cx| {
+                this.find_open = true;
+                this.focus_area = FocusArea::FindQuery;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &crate::menu::ToggleLeft, _, cx| {
+                this.show_left = !this.show_left;
+                this.save_workspace_state();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &crate::menu::ToggleRight, _, cx| {
+                this.show_right = !this.show_right;
+                this.save_workspace_state();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &crate::menu::OpenCommandPalette, _, cx| {
+                this.palette_query.clear();
+                this.palette_selected = 0;
+                this.focus_area = FocusArea::CommandPalette;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &crate::menu::OpenGraph, _, cx| {
+                this.show_graph = !this.show_graph;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &crate::menu::OpenSettings, _, cx| {
+                this.show_settings = !this.show_settings;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &crate::menu::Quit, _, cx| {
+                this.flush_if_dirty();
+                cx.quit();
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, window, cx| {
+                if let Some(drag) = this.resize_drag {
+                    let vp_w = f32::from(window.viewport_size().width);
+                    let mx = f32::from(ev.position.x);
+                    match drag {
+                        ResizeDrag::Left => {
+                            this.left_width = (mx - 40.0).clamp(170.0, 440.0);
+                        }
+                        ResizeDrag::Right => {
+                            this.right_width = (vp_w - mx).clamp(170.0, 420.0);
+                        }
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.resize_drag.take().is_some() {
+                        this.save_workspace_state();
+                        cx.notify();
+                    }
+                }),
+            )
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -1858,7 +1967,7 @@ impl Render for GrapheneApp {
             // Left sidebar
             .when(self.show_left, |el| el.child(
                 div()
-                    .w(px(250.))
+                    .w(px(self.left_width))
                     .h_full()
                     .bg(rgb(pal.bg_elev))
                     .border_r_1()
@@ -2123,10 +2232,30 @@ impl Render for GrapheneApp {
                                                     }))
                                                     .cursor_pointer()
                                                     .hover(|s| s.bg(rgb(BG_HOVER)))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.open_note(&open_path);
-                                                        cx.notify();
+                                                    .on_click(cx.listener({
+                                                        let p = open_path.clone();
+                                                        move |this, _, _, cx| {
+                                                            this.open_note(&p);
+                                                            cx.notify();
+                                                        }
                                                     }))
+                                                    .on_mouse_down(
+                                                        gpui::MouseButton::Right,
+                                                        cx.listener(
+                                                            move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                                                this.context_menu = Some(
+                                                                    ContextMenuState {
+                                                                        x: f32::from(ev.position.x),
+                                                                        y: f32::from(ev.position.y),
+                                                                        target: ContextMenuTarget::Note(
+                                                                            open_path.clone(),
+                                                                        ),
+                                                                    },
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        ),
+                                                    )
                                                     .child(SharedString::from(name))
                                                     .into_any_element(),
                                             );
@@ -2369,6 +2498,24 @@ impl Render for GrapheneApp {
                             }),
                     ),
             ))
+            // Draggable left sidebar resize handle
+            .when(self.show_left, |el| {
+                el.child(
+                    div()
+                        .id("resize-left")
+                        .w(px(4.))
+                        .h_full()
+                        .cursor_col_resize()
+                        .hover(|s| s.bg(rgb(pal.accent)))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.resize_drag = Some(ResizeDrag::Left);
+                                cx.notify();
+                            }),
+                        ),
+                )
+            })
             // Center editor / preview pane
             .child(
                 div()
@@ -2808,8 +2955,8 @@ impl Render for GrapheneApp {
                                         }
                                     }
                                     let viewport_w = f32::from(window.viewport_size().width);
-                                    let left_w = 40.0 + if self.show_left { 250.0 } else { 0.0 };
-                                    let right_w = if self.show_right { 230.0 } else { 0.0 };
+                                    let left_w = 40.0 + if self.show_left { self.left_width } else { 0.0 };
+                                    let right_w = if self.show_right { self.right_width } else { 0.0 };
                                     let center_w = (viewport_w - left_w - right_w).max(240.0);
                                     let pane_w = if self.view_mode == ViewMode::Split {
                                         (center_w - 1.0) * 0.5
@@ -2839,10 +2986,28 @@ impl Render for GrapheneApp {
                             ))),
                     ),
             )
+            // Draggable right panel resize handle
+            .when(self.show_right, |el| {
+                el.child(
+                    div()
+                        .id("resize-right")
+                        .w(px(4.))
+                        .h_full()
+                        .cursor_col_resize()
+                        .hover(|s| s.bg(rgb(pal.accent)))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.resize_drag = Some(ResizeDrag::Right);
+                                cx.notify();
+                            }),
+                        ),
+                )
+            })
             // Right backlinks & outgoing links panel
             .when(self.show_right, |el| el.child(
                 div()
-                    .w(px(230.))
+                    .w(px(self.right_width))
                     .h_full()
                     .bg(rgb(BG_ELEV))
                     .border_l_1()
@@ -3074,6 +3239,18 @@ impl Render for GrapheneApp {
             .when(self.focus_area == FocusArea::CommandPalette, |el| {
                 el.child(self.render_command_palette(pal, cx))
             })
+            .when_some(self.context_menu.clone(), |el, menu| {
+                el.child(self.render_context_menu(&menu, pal, cx))
+            })
     }
+}
+
+fn parse_json_number(raw: &str, key: &str) -> Option<f32> {
+    let start = raw.find(key)? + key.len();
+    let num: String = raw[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    num.parse::<f32>().ok()
 }
 

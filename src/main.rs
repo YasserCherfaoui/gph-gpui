@@ -3,6 +3,7 @@ mod editor;
 mod editor_element;
 mod ime;
 mod media;
+mod menu;
 mod modals;
 mod preview;
 mod syntax;
@@ -21,6 +22,7 @@ fn main() -> anyhow::Result<()> {
     let vault = resolve_startup_vault()?;
 
     gpui_platform::application().run(move |cx: &mut App| {
+        menu::install_app_menus(cx);
         let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
         let vault_clone = vault.clone();
         cx.open_window(

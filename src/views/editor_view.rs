@@ -5,12 +5,12 @@ use crate::editor::is_rtl_line;
 use crate::editor_element;
 use crate::syntax::{build_fenced_code_runs, build_markdown_runs};
 use crate::theme::{Palette, ACCENT, QUOTE_COLOR};
-use crate::widgets::{action_btn, field_box};
+use crate::widgets::{action_btn, field_box, scrollbar_overlay};
 
 impl GrapheneApp {
     fn editor_col_from_x(&self, x: f32) -> usize {
         // Estimate column from Menlo monospace advance width (~0.60 * font_size)
-        let sidebar_w = if self.show_left { 250.0 } else { 0.0 };
+        let sidebar_w = if self.show_left { self.left_width } else { 0.0 };
         let text_left = 40.0 + sidebar_w + 16.0 + 8.0 + 28.0 + 12.0;
         let rel_x = (x - text_left).max(0.0);
         let char_w = (self.font_size * 0.60).max(6.0);
@@ -149,12 +149,59 @@ impl GrapheneApp {
             })
             .child(
                 div()
-                    .id("editor-scroll")
-                    .track_scroll(&self.editor_scroll)
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    .overflow_y_scroll()
+                    .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
+                        let mut inserted = 0usize;
+                        for path in paths.paths() {
+                            let ext = path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            if matches!(
+                                ext.as_str(),
+                                "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp"
+                            ) {
+                                if let Ok(bytes) = std::fs::read(path) {
+                                    let name = path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("image.png");
+                                    if let Ok(rel) = this.vault.save_attachment(&bytes, name) {
+                                        this.buffer.insert_str(&format!("![[{rel}]]\n"));
+                                        this.mark_edited();
+                                        inserted += 1;
+                                    }
+                                }
+                            }
+                        }
+                        if inserted > 0 {
+                            this.status = format!("Embedded {inserted} dropped image(s)");
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                            this.context_menu = Some(crate::app::ContextMenuState {
+                                x: f32::from(ev.position.x),
+                                y: f32::from(ev.position.y),
+                                target: crate::app::ContextMenuTarget::Editor,
+                            });
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("editor-scroll")
+                            .track_scroll(&self.editor_scroll)
+                            .size_full()
+                            .min_h_0()
+                            .min_w_0()
+                            .overflow_y_scroll()
                     .bg(rgb(pal.bg))
                     .p_4()
                     .font_family("Menlo")
@@ -440,6 +487,10 @@ impl GrapheneApp {
                             )
                             .child(div().flex_1().min_w_0().child(content_el))
                     })),
+                    )
+                    .when_some(scrollbar_overlay(&self.editor_scroll, pal), |el, bar| {
+                        el.child(bar)
+                    }),
             )
     }
 }
