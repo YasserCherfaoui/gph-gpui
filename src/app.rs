@@ -32,6 +32,8 @@ use crate::workspace::{save_last_vault_path, spawn_vault_watcher};
 pub(crate) enum FocusArea {
     Editor,
     Search,
+    FindQuery,
+    FindReplace,
     NewNote,
     RenameNote,
     QuickSwitcher,
@@ -117,6 +119,14 @@ pub struct GrapheneApp {
     pub(crate) is_selecting_text: bool,
     pub(crate) ime_marked_range: Option<std::ops::Range<usize>>,
     pub(crate) editor_layout_cache: editor_element::EditorLayoutCache,
+    pub(crate) editor_scroll: gpui::ScrollHandle,
+    pub(crate) cursor_visible: bool,
+    pub(crate) cursor_blink_ticks: u8,
+    pub(crate) last_cursor_move: Instant,
+    pub(crate) find_open: bool,
+    pub(crate) find_query: String,
+    pub(crate) find_replace: String,
+    pub(crate) find_match_idx: usize,
     pub(crate) ac_selected: usize,
     pub(crate) last_edit_at: Option<Instant>,
     pub(crate) view_mode: ViewMode,
@@ -183,6 +193,14 @@ impl GrapheneApp {
             is_selecting_text: false,
             ime_marked_range: None,
             editor_layout_cache: editor_element::EditorLayoutCache::new(),
+            editor_scroll: gpui::ScrollHandle::new(),
+            cursor_visible: true,
+            cursor_blink_ticks: 0,
+            last_cursor_move: Instant::now(),
+            find_open: false,
+            find_query: String::new(),
+            find_replace: String::new(),
+            find_match_idx: 0,
             ac_selected: 0,
             last_edit_at: None,
             view_mode: ViewMode::Split,
@@ -219,6 +237,25 @@ impl GrapheneApp {
                                 dirty_ui = true;
                             }
                         }
+                    }
+                    // Subtle blinking cursor (~500ms period), paused briefly while typing/moving.
+                    if app.focus_area == FocusArea::Editor && app.view_mode != ViewMode::Preview {
+                        if app.last_cursor_move.elapsed() < Duration::from_millis(450) {
+                            if !app.cursor_visible {
+                                app.cursor_visible = true;
+                                app.cursor_blink_ticks = 0;
+                                dirty_ui = true;
+                            }
+                        } else {
+                            app.cursor_blink_ticks = app.cursor_blink_ticks.wrapping_add(1);
+                            if app.cursor_blink_ticks % 2 == 0 {
+                                app.cursor_visible = !app.cursor_visible;
+                                dirty_ui = true;
+                            }
+                        }
+                    } else if !app.cursor_visible {
+                        app.cursor_visible = true;
+                        dirty_ui = true;
                     }
                     if dirty_ui {
                         cx.notify();
@@ -864,6 +901,30 @@ impl GrapheneApp {
         if self.buffer.dirty {
             self.last_edit_at = Some(Instant::now());
         }
+        self.cursor_visible = true;
+        self.cursor_blink_ticks = 0;
+        self.last_cursor_move = Instant::now();
+    }
+
+    pub(crate) fn scroll_cursor_into_view(&self) {
+        self.editor_scroll.scroll_to_item(self.buffer.cursor.row);
+    }
+
+    pub(crate) fn jump_to_find_match(&mut self, delta: isize) {
+        let matches = self.buffer.find_matches(&self.find_query);
+        if matches.is_empty() {
+            self.find_match_idx = 0;
+            return;
+        }
+        let len = matches.len() as isize;
+        let next = (self.find_match_idx as isize + delta).rem_euclid(len) as usize;
+        self.find_match_idx = next;
+        let (row, sc, ec) = matches[next];
+        self.buffer.set_cursor(row, sc, false);
+        self.buffer.set_cursor(row, ec, true);
+        self.cursor_visible = true;
+        self.last_cursor_move = Instant::now();
+        self.scroll_cursor_into_view();
     }
 
     fn switcher_results(&self) -> Vec<IndexedNote> {
@@ -969,6 +1030,18 @@ impl GrapheneApp {
                 }
                 "k" => {
                     self.focus_area = FocusArea::Search;
+                    cx.notify();
+                    return;
+                }
+                "f" => {
+                    self.find_open = true;
+                    if let Some(sel) = self.buffer.selected_text() {
+                        if !sel.is_empty() && !sel.contains('\n') {
+                            self.find_query = sel;
+                            self.find_match_idx = 0;
+                        }
+                    }
+                    self.focus_area = FocusArea::FindQuery;
                     cx.notify();
                     return;
                 }
@@ -1179,6 +1252,51 @@ impl GrapheneApp {
         }
 
         match self.focus_area {
+            FocusArea::FindQuery => match ks.key.as_str() {
+                "escape" => {
+                    self.find_open = false;
+                    self.focus_area = FocusArea::Editor;
+                }
+                "tab" => self.focus_area = FocusArea::FindReplace,
+                "backspace" => {
+                    self.find_query.pop();
+                    self.find_match_idx = 0;
+                }
+                "enter" => {
+                    self.jump_to_find_match(if shift { -1 } else { 1 });
+                }
+                _ => {
+                    if let Some(ch) = ks.key_char.as_deref() {
+                        self.find_query.push_str(ch);
+                        self.find_match_idx = 0;
+                        self.jump_to_find_match(0);
+                    }
+                }
+            },
+            FocusArea::FindReplace => match ks.key.as_str() {
+                "escape" => {
+                    self.find_open = false;
+                    self.focus_area = FocusArea::Editor;
+                }
+                "tab" => self.focus_area = FocusArea::FindQuery,
+                "backspace" => {
+                    self.find_replace.pop();
+                }
+                "enter" => {
+                    let matches = self.buffer.find_matches(&self.find_query);
+                    if let Some(&(row, sc, ec)) = matches.get(self.find_match_idx) {
+                        let repl = self.find_replace.clone();
+                        self.buffer.replace_match(row, sc, ec, &repl);
+                        self.mark_edited();
+                        self.jump_to_find_match(0);
+                    }
+                }
+                _ => {
+                    if let Some(ch) = ks.key_char.as_deref() {
+                        self.find_replace.push_str(ch);
+                    }
+                }
+            },
             FocusArea::Search => match ks.key.as_str() {
                 "escape" => self.focus_area = FocusArea::Editor,
                 "backspace" => {
@@ -1410,25 +1528,85 @@ impl GrapheneApp {
                             self.buffer.move_right(shift);
                         }
                     }
-                    "up" => self.buffer.move_up(shift),
-                    "down" => self.buffer.move_down(shift),
-                    "home" => self.buffer.move_home(shift),
-                    "end" => self.buffer.move_end(shift),
-                    "enter" => self.buffer.insert_newline(),
+                    "up" => {
+                        if let Some(next_col) = self.editor_layout_cache.visual_move_vertical(
+                            self.buffer.cursor.row,
+                            self.buffer.cursor.col,
+                            -1,
+                        ) {
+                            self.buffer
+                                .set_cursor(self.buffer.cursor.row, next_col, shift);
+                        } else {
+                            self.buffer.move_up(shift);
+                        }
+                        self.cursor_visible = true;
+                        self.last_cursor_move = Instant::now();
+                        self.scroll_cursor_into_view();
+                    }
+                    "down" => {
+                        if let Some(next_col) = self.editor_layout_cache.visual_move_vertical(
+                            self.buffer.cursor.row,
+                            self.buffer.cursor.col,
+                            1,
+                        ) {
+                            self.buffer
+                                .set_cursor(self.buffer.cursor.row, next_col, shift);
+                        } else {
+                            self.buffer.move_down(shift);
+                        }
+                        self.cursor_visible = true;
+                        self.last_cursor_move = Instant::now();
+                        self.scroll_cursor_into_view();
+                    }
+                    "home" => {
+                        self.buffer.move_home(shift);
+                        self.cursor_visible = true;
+                        self.last_cursor_move = Instant::now();
+                    }
+                    "end" => {
+                        self.buffer.move_end(shift);
+                        self.cursor_visible = true;
+                        self.last_cursor_move = Instant::now();
+                    }
+                    "enter" => {
+                        self.buffer.insert_newline();
+                        self.scroll_cursor_into_view();
+                    }
                     "backspace" => {
                         if alt {
                             self.buffer.delete_word_backward();
-                        } else {
+                        } else if !self.buffer.backspace_pair() {
                             self.buffer.backspace();
                         }
+                        self.scroll_cursor_into_view();
                     }
                     "delete" => self.buffer.delete(),
-                    "escape" => self.buffer.clear_selection(),
-                    "tab" => self.buffer.insert_str("  "),
+                    "escape" => {
+                        if self.find_open {
+                            self.find_open = false;
+                        } else {
+                            self.buffer.clear_selection();
+                        }
+                    }
+                    "tab" => {
+                        if shift {
+                            self.buffer.outdent_lines();
+                        } else {
+                            self.buffer.indent_lines();
+                        }
+                    }
                     _ => {
                         if let Some(ch) = ks.key_char.as_deref() {
-                            self.buffer.insert_str(ch);
+                            let mut chars = ch.chars();
+                            if let (Some(single), None) = (chars.next(), chars.next()) {
+                                if !self.buffer.insert_paired_char(single) {
+                                    self.buffer.insert_str(ch);
+                                }
+                            } else {
+                                self.buffer.insert_str(ch);
+                            }
                             self.ac_selected = 0;
+                            self.scroll_cursor_into_view();
                         }
                     }
                 }

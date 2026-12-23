@@ -184,6 +184,9 @@ impl EntityInputHandler for GrapheneApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
+        if let Some((row, col)) = self.editor_layout_cache.pos_for_point(pt) {
+            return Some(pos_to_utf16_offset(&self.buffer.lines, row, col));
+        }
         let row = self.buffer.cursor.row;
         let col = self.editor_layout_cache.col_for_position(row, pt)?;
         Some(pos_to_utf16_offset(&self.buffer.lines, row, col))

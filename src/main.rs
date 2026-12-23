@@ -5,6 +5,7 @@ mod ime;
 mod media;
 mod modals;
 mod preview;
+mod syntax;
 mod theme;
 mod views;
 mod widgets;

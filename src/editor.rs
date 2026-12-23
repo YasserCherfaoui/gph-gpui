@@ -685,6 +685,253 @@ fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
         .unwrap_or(s.len())
 }
 
+impl EditorBuffer {
+    /// Indent the active line or every line covered by the current selection by 2 spaces.
+    pub fn indent_lines(&mut self) {
+        self.push_undo();
+        let (start_row, end_row) = match self.selection() {
+            Some((s, e)) => (s.row, e.row),
+            None => (self.cursor.row, self.cursor.row),
+        };
+        for r in start_row..=end_row {
+            if let Some(line) = self.lines.get_mut(r) {
+                line.insert_str(0, "  ");
+            }
+        }
+        self.cursor.col += 2;
+        if let Some(ref mut a) = self.anchor {
+            a.col += 2;
+        }
+        self.dirty = true;
+    }
+
+    /// Outdent the active line or every line covered by the current selection by up to 2 spaces.
+    pub fn outdent_lines(&mut self) {
+        let (start_row, end_row) = match self.selection() {
+            Some((s, e)) => (s.row, e.row),
+            None => (self.cursor.row, self.cursor.row),
+        };
+        let mut any = false;
+        self.push_undo();
+        let mut cursor_removed = 0usize;
+        let mut anchor_removed = 0usize;
+        for r in start_row..=end_row {
+            if let Some(line) = self.lines.get_mut(r) {
+                let remove = if line.starts_with("  ") {
+                    2
+                } else if line.starts_with(' ') || line.starts_with('\t') {
+                    1
+                } else {
+                    0
+                };
+                if remove > 0 {
+                    line.drain(..remove);
+                    any = true;
+                    if r == self.cursor.row {
+                        cursor_removed = remove;
+                    }
+                    if self.anchor.map(|a| a.row) == Some(r) {
+                        anchor_removed = remove;
+                    }
+                }
+            }
+        }
+        if any {
+            self.cursor.col = self.cursor.col.saturating_sub(cursor_removed);
+            if let Some(ref mut a) = self.anchor {
+                a.col = a.col.saturating_sub(anchor_removed);
+            }
+            self.dirty = true;
+        } else {
+            self.undo_stack.pop();
+        }
+    }
+
+    /// Auto-pair opening delimiters or skip over an already-present closing delimiter.
+    /// Returns `true` if handled.
+    pub fn insert_paired_char(&mut self, ch: char) -> bool {
+        let close = match ch {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            '{' => Some('}'),
+            '"' => Some('"'),
+            '\'' => Some('\''),
+            '`' => Some('`'),
+            _ => None,
+        };
+        let is_closing = matches!(ch, ')' | ']' | '}' | '"' | '\'' | '`');
+
+        // Wrap active selection in pair
+        if let Some(closer) = close {
+            if self.selection().is_some() {
+                if let Some(sel) = self.selected_text() {
+                    self.push_undo();
+                    self.delete_selection_inner();
+                    let wrapped = format!("{ch}{sel}{closer}");
+                    self.insert_raw_no_undo(&wrapped);
+                    self.dirty = true;
+                    return true;
+                }
+            }
+        }
+
+        // Skip over matching closing character directly ahead of cursor
+        if is_closing {
+            let line = &self.lines[self.cursor.row];
+            if line.chars().nth(self.cursor.col) == Some(ch) {
+                self.cursor.col += 1;
+                return true;
+            }
+        }
+
+        if let Some(closer) = close {
+            // Avoid auto-pairing apostrophes inside words (e.g. don't)
+            if ch == '\'' && self.cursor.col > 0 {
+                let prev = self.lines[self.cursor.row]
+                    .chars()
+                    .nth(self.cursor.col - 1);
+                if prev.map(|c| c.is_alphanumeric()).unwrap_or(false) {
+                    return false;
+                }
+            }
+            self.push_undo();
+            self.delete_selection_inner();
+            let row = self.cursor.row;
+            let byte = char_to_byte_idx(&self.lines[row], self.cursor.col);
+            self.lines[row].insert(byte, closer);
+            self.lines[row].insert(byte, ch);
+            self.cursor.col += 1;
+            self.dirty = true;
+            return true;
+        }
+        false
+    }
+
+    fn insert_raw_no_undo(&mut self, text: &str) {
+        for ch in text.chars() {
+            if ch == '\n' {
+                self.insert_newline_inner();
+            } else {
+                self.insert_char_inner(ch);
+            }
+        }
+    }
+
+    /// Delete an empty matching pair `()`, `[]`, `{}`, `""`, `''`, `` `` `` around the cursor.
+    pub fn backspace_pair(&mut self) -> bool {
+        if self.selection().is_some() || self.cursor.col == 0 {
+            return false;
+        }
+        let line = &self.lines[self.cursor.row];
+        let prev = line.chars().nth(self.cursor.col - 1);
+        let next = line.chars().nth(self.cursor.col);
+        let matched = matches!(
+            (prev, next),
+            (Some('('), Some(')'))
+                | (Some('['), Some(']'))
+                | (Some('{'), Some('}'))
+                | (Some('"'), Some('"'))
+                | (Some('\''), Some('\''))
+                | (Some('`'), Some('`'))
+        );
+        if !matched {
+            return false;
+        }
+        self.push_undo();
+        let row = self.cursor.row;
+        let next_byte = char_to_byte_idx(&self.lines[row], self.cursor.col);
+        let prev_byte = char_to_byte_idx(&self.lines[row], self.cursor.col - 1);
+        self.lines[row].remove(next_byte);
+        self.lines[row].remove(prev_byte);
+        self.cursor.col -= 1;
+        self.dirty = true;
+        true
+    }
+
+    /// Case-insensitive search returning `(row, start_char_col, end_char_col)` tuples.
+    pub fn find_matches(&self, query: &str) -> Vec<(usize, usize, usize)> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let q_lower = query.to_lowercase();
+        let q_chars = q_lower.chars().count();
+        let mut matches = Vec::new();
+        for (row, line) in self.lines.iter().enumerate() {
+            let l_chars: Vec<char> = line.chars().collect();
+            let lower_chars: Vec<char> = line.to_lowercase().chars().collect();
+            if lower_chars.len() != l_chars.len() {
+                // Fallback byte scan for rare multi-char lowercase expansions
+                let line_lower = line.to_lowercase();
+                let mut start = 0;
+                while let Some(pos) = line_lower[start..].find(&q_lower) {
+                    let abs = start + pos;
+                    let sc = line_lower[..abs].chars().count();
+                    let ec = sc + q_chars;
+                    matches.push((row, sc, ec.min(l_chars.len())));
+                    start = abs + q_lower.len().max(1);
+                }
+                continue;
+            }
+            let q_vec: Vec<char> = q_lower.chars().collect();
+            if q_vec.len() > lower_chars.len() {
+                continue;
+            }
+            let mut c = 0;
+            while c + q_vec.len() <= lower_chars.len() {
+                if lower_chars[c..c + q_vec.len()] == q_vec[..] {
+                    matches.push((row, c, c + q_vec.len()));
+                    c += q_vec.len();
+                } else {
+                    c += 1;
+                }
+            }
+        }
+        matches
+    }
+
+    /// Replace a single match at `(row, start_col..end_col)` with `replacement`.
+    pub fn replace_match(
+        &mut self,
+        row: usize,
+        start_col: usize,
+        end_col: usize,
+        replacement: &str,
+    ) -> bool {
+        if row >= self.lines.len() || end_col <= start_col {
+            return false;
+        }
+        self.push_undo();
+        let sb = char_to_byte_idx(&self.lines[row], start_col);
+        let eb = char_to_byte_idx(&self.lines[row], end_col);
+        self.lines[row].replace_range(sb..eb, replacement);
+        self.cursor = Cursor {
+            row,
+            col: start_col + replacement.chars().count(),
+        };
+        self.anchor = None;
+        self.dirty = true;
+        true
+    }
+
+    /// Replace every match of `query` across the buffer. Returns number of replacements made.
+    pub fn replace_all(&mut self, query: &str, replacement: &str) -> usize {
+        let matches = self.find_matches(query);
+        if matches.is_empty() {
+            return 0;
+        }
+        self.push_undo();
+        let count = matches.len();
+        for (row, start_col, end_col) in matches.into_iter().rev() {
+            let sb = char_to_byte_idx(&self.lines[row], start_col);
+            let eb = char_to_byte_idx(&self.lines[row], end_col);
+            self.lines[row].replace_range(sb..eb, replacement);
+        }
+        self.anchor = None;
+        self.dirty = true;
+        count
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -793,5 +1040,28 @@ mod tests {
         buf.delete_to_line_start();
         assert_eq!(buf.lines[0], " beta");
         assert_eq!(buf.cursor.col, 0);
+    }
+
+    #[test]
+    fn indent_outdent_autopair_and_find_replace() {
+        let mut buf = EditorBuffer::from_markdown("hello\nworld");
+        buf.select_all();
+        buf.indent_lines();
+        assert_eq!(buf.lines, vec!["  hello", "  world"]);
+        buf.outdent_lines();
+        assert_eq!(buf.lines, vec!["hello", "world"]);
+
+        let mut pair = EditorBuffer::from_markdown("");
+        assert!(pair.insert_paired_char('('));
+        assert_eq!(pair.lines, vec!["()"]);
+        assert_eq!(pair.cursor.col, 1);
+        assert!(pair.backspace_pair());
+        assert_eq!(pair.lines, vec![""]);
+
+        let mut finder = EditorBuffer::from_markdown("Foo bar foo\nFOO");
+        let m = finder.find_matches("foo");
+        assert_eq!(m, vec![(0, 0, 3), (0, 8, 11), (1, 0, 3)]);
+        assert_eq!(finder.replace_all("foo", "baz"), 3);
+        assert_eq!(finder.lines, vec!["baz bar baz", "baz"]);
     }
 }

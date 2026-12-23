@@ -44,10 +44,68 @@ impl EditorLayoutCache {
         let safe = floor_char_boundary(&entry.text, clamped);
         Some(entry.text[..safe].chars().count())
     }
+
+    /// Find the cached row and exact UTF-8 character column at a window-space point.
+    pub fn pos_for_point(&self, position: Point<Pixels>) -> Option<(usize, usize)> {
+        let map = self.0.borrow();
+        let (&row, entry) = map
+            .iter()
+            .find(|(_, e)| e.bounds.contains(&position))?;
+        let local = point(
+            position.x - entry.bounds.origin.x,
+            (position.y - entry.bounds.origin.y).max(px(0.)),
+        );
+        let byte_idx = match entry
+            .layout
+            .closest_index_for_position(local, entry.line_height)
+        {
+            Ok(idx) | Err(idx) => idx,
+        };
+        let clamped = byte_idx.min(entry.text.len());
+        let safe = floor_char_boundary(&entry.text, clamped);
+        Some((row, entry.text[..safe].chars().count()))
+    }
+
+    /// Move vertically inside a wrapped logical row if another visual sub-row exists.
+    /// Returns `Some(new_char_col)` when staying on the same logical row, or `None`
+    /// when the caller should jump to the adjacent logical buffer row.
+    pub fn visual_move_vertical(&self, row: usize, col: usize, dir: isize) -> Option<usize> {
+        let map = self.0.borrow();
+        let entry = map.get(&row)?;
+        let byte_idx = char_to_byte(&entry.text, col);
+        let cur = entry
+            .layout
+            .position_for_index(byte_idx, entry.line_height)?;
+        let total_h = entry.bounds.size.height;
+        let target_y = if dir < 0 {
+            if cur.y < entry.line_height * 0.5 {
+                return None;
+            }
+            cur.y - entry.line_height * 0.5
+        } else {
+            if cur.y + entry.line_height * 1.5 > total_h {
+                return None;
+            }
+            cur.y + entry.line_height * 1.5
+        };
+        let next_byte = match entry
+            .layout
+            .closest_index_for_position(point(cur.x, target_y), entry.line_height)
+        {
+            Ok(idx) | Err(idx) => idx,
+        };
+        let clamped = next_byte.min(entry.text.len());
+        let safe = floor_char_boundary(&entry.text, clamped);
+        let next_col = entry.text[..safe].chars().count();
+        (next_col != col).then_some(next_col)
+    }
 }
 
+use std::ops::Range;
+
 /// Custom GPUI `Element` rendering one Markdown buffer row using `shape_text` + `WrappedLine`.
-/// Gives pixel-accurate soft-wrapping, selection quads, cursor placement, emoji width, and RTL.
+/// Gives pixel-accurate soft-wrapping, multi-run syntax highlighting, find match highlights,
+/// selection quads, blinking cursor placement, emoji width, and RTL.
 pub struct EditorLineElement {
     pub row: usize,
     pub text: String,
@@ -55,8 +113,14 @@ pub struct EditorLineElement {
     pub font_size: Pixels,
     pub line_height: Pixels,
     pub text_color: u32,
+    pub runs: Vec<(Range<usize>, u32)>,
     pub selection_color: u32,
+    pub match_color: u32,
+    pub active_match_color: u32,
+    pub match_ranges: Vec<(usize, usize)>,
+    pub active_match_range: Option<(usize, usize)>,
     pub cursor_color: u32,
+    pub cursor_visible: bool,
     /// Optional `(start_char_col, end_char_col)` selection range within this row.
     pub selection: Option<(usize, usize)>,
     /// Optional cursor character column if this row is active.
@@ -98,14 +162,12 @@ impl Element for EditorLineElement {
         } else {
             self.text.clone()
         };
-        let run = TextRun {
-            len: text.len(),
-            font: font(self.font_family.clone()),
-            color: rgb(self.text_color).into(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
+        let text_runs = build_gpui_runs(
+            &text,
+            &self.runs,
+            self.font_family.clone(),
+            self.text_color,
+        );
 
         let layout_id = window.request_measured_layout(style, {
             let text_system = window.text_system().clone();
@@ -119,7 +181,7 @@ impl Element for EditorLineElement {
                     .shape_text(
                         SharedString::from(text.clone()),
                         font_size,
-                        &[run.clone()],
+                        &text_runs,
                         max_w,
                         None,
                     )
@@ -153,21 +215,19 @@ impl Element for EditorLineElement {
         } else {
             self.text.clone()
         };
-        let run = TextRun {
-            len: display_text.len(),
-            font: font(self.font_family.clone()),
-            color: rgb(self.text_color).into(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
+        let text_runs = build_gpui_runs(
+            &display_text,
+            &self.runs,
+            self.font_family.clone(),
+            self.text_color,
+        );
         let wrap_w = bounds.size.width.max(px(40.));
         let wrapped = window
             .text_system()
             .shape_text(
                 SharedString::from(display_text),
                 self.font_size,
-                &[run],
+                &text_runs,
                 Some(wrap_w),
                 None,
             )
@@ -204,47 +264,40 @@ impl Element for EditorLineElement {
         let line_height = self.line_height;
         let wrapped = &state.wrapped;
 
+        // 0. Paint find-in-note match highlights.
+        for &(ms, me) in &self.match_ranges {
+            let is_active_match = self.active_match_range == Some((ms, me));
+            let color = if is_active_match {
+                self.active_match_color
+            } else {
+                self.match_color
+            };
+            paint_char_range_quads(
+                &self.text,
+                ms,
+                me,
+                wrapped,
+                origin,
+                state.bounds.size.width,
+                line_height,
+                color,
+                window,
+            );
+        }
+
         // 1. Paint exact selection rectangles across wrapped sub-rows.
         if let Some((start_col, end_col)) = self.selection {
-            if end_col > start_col {
-                let s_byte = char_to_byte(&self.text, start_col);
-                let e_byte = char_to_byte(&self.text, end_col);
-                if let (Some(sp), Some(ep)) = (
-                    wrapped.position_for_index(s_byte, line_height),
-                    wrapped.position_for_index(e_byte, line_height),
-                ) {
-                    if (sp.y - ep.y).abs() < px(1.) {
-                        let sel_bounds = Bounds::new(
-                            point(origin.x + sp.x, origin.y + sp.y),
-                            size((ep.x - sp.x).max(px(2.)), line_height),
-                        );
-                        window.paint_quad(fill(sel_bounds, rgb(self.selection_color)));
-                    } else {
-                        // First visual sub-row
-                        let first = Bounds::new(
-                            point(origin.x + sp.x, origin.y + sp.y),
-                            size((state.bounds.size.width - sp.x).max(px(2.)), line_height),
-                        );
-                        window.paint_quad(fill(first, rgb(self.selection_color)));
-                        // Middle full visual sub-rows
-                        let mut y = sp.y + line_height;
-                        while y + px(1.) < ep.y {
-                            let mid = Bounds::new(
-                                point(origin.x, origin.y + y),
-                                size(state.bounds.size.width, line_height),
-                            );
-                            window.paint_quad(fill(mid, rgb(self.selection_color)));
-                            y += line_height;
-                        }
-                        // Last visual sub-row
-                        let last = Bounds::new(
-                            point(origin.x, origin.y + ep.y),
-                            size(ep.x.max(px(2.)), line_height),
-                        );
-                        window.paint_quad(fill(last, rgb(self.selection_color)));
-                    }
-                }
-            }
+            paint_char_range_quads(
+                &self.text,
+                start_col,
+                end_col,
+                wrapped,
+                origin,
+                state.bounds.size.width,
+                line_height,
+                self.selection_color,
+                window,
+            );
         }
 
         // 2. Paint shaped text with accurate wrapping and RTL alignment.
@@ -255,21 +308,129 @@ impl Element for EditorLineElement {
         };
         let _ = wrapped.paint(origin, line_height, align, Some(state.bounds), window, cx);
 
-        // 3. Paint exact 2px cursor bar on the active row (even on wrapped sub-rows!).
-        if let Some(col) = self.cursor_col {
-            let byte_idx = if self.text.is_empty() {
-                0
-            } else {
-                char_to_byte(&self.text, col)
-            };
-            let pos = wrapped
-                .position_for_index(byte_idx, line_height)
-                .unwrap_or_else(|| point(px(0.), px(0.)));
-            let cursor_bounds = Bounds::new(
-                point(origin.x + pos.x, origin.y + pos.y + px(1.)),
-                size(px(2.), (line_height - px(2.)).max(px(12.))),
+        // 3. Paint exact 2px cursor bar on the active row (respecting blink state).
+        if self.cursor_visible {
+            if let Some(col) = self.cursor_col {
+                let byte_idx = if self.text.is_empty() {
+                    0
+                } else {
+                    char_to_byte(&self.text, col)
+                };
+                let pos = wrapped
+                    .position_for_index(byte_idx, line_height)
+                    .unwrap_or_else(|| point(px(0.), px(0.)));
+                let cursor_bounds = Bounds::new(
+                    point(origin.x + pos.x, origin.y + pos.y + px(1.)),
+                    size(px(2.), (line_height - px(2.)).max(px(12.))),
+                );
+                window.paint_quad(fill(cursor_bounds, rgb(self.cursor_color)));
+            }
+        }
+    }
+}
+
+fn build_gpui_runs(
+    text: &str,
+    runs: &[(Range<usize>, u32)],
+    font_family: SharedString,
+    default_color: u32,
+) -> Vec<TextRun> {
+    if runs.is_empty() {
+        return vec![TextRun {
+            len: text.len(),
+            font: font(font_family),
+            color: rgb(default_color).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+    }
+    let mut out = Vec::with_capacity(runs.len());
+    let mut cursor = 0usize;
+    let total = text.len();
+    for (range, color) in runs {
+        let s = range.start.min(total);
+        let e = range.end.min(total);
+        if s > cursor {
+            out.push(TextRun {
+                len: s - cursor,
+                font: font(font_family.clone()),
+                color: rgb(default_color).into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            });
+            cursor = s;
+        }
+        if e > cursor {
+            out.push(TextRun {
+                len: e - cursor,
+                font: font(font_family.clone()),
+                color: rgb(*color).into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            });
+            cursor = e;
+        }
+    }
+    if cursor < total {
+        out.push(TextRun {
+            len: total - cursor,
+            font: font(font_family),
+            color: rgb(default_color).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_char_range_quads(
+    text: &str,
+    start_col: usize,
+    end_col: usize,
+    wrapped: &WrappedLine,
+    origin: Point<Pixels>,
+    max_width: Pixels,
+    line_height: Pixels,
+    color: u32,
+    window: &mut Window,
+) {
+    if end_col <= start_col {
+        return;
+    }
+    let s_byte = char_to_byte(text, start_col);
+    let e_byte = char_to_byte(text, end_col);
+    if let (Some(sp), Some(ep)) = (
+        wrapped.position_for_index(s_byte, line_height),
+        wrapped.position_for_index(e_byte, line_height),
+    ) {
+        if (sp.y - ep.y).abs() < px(1.) {
+            let sel_bounds = Bounds::new(
+                point(origin.x + sp.x, origin.y + sp.y),
+                size((ep.x - sp.x).max(px(2.)), line_height),
             );
-            window.paint_quad(fill(cursor_bounds, rgb(self.cursor_color)));
+            window.paint_quad(fill(sel_bounds, rgb(color)));
+        } else {
+            let first = Bounds::new(
+                point(origin.x + sp.x, origin.y + sp.y),
+                size((max_width - sp.x).max(px(2.)), line_height),
+            );
+            window.paint_quad(fill(first, rgb(color)));
+            let mut y = sp.y + line_height;
+            while y + px(1.) < ep.y {
+                let mid = Bounds::new(point(origin.x, origin.y + y), size(max_width, line_height));
+                window.paint_quad(fill(mid, rgb(color)));
+                y += line_height;
+            }
+            let last = Bounds::new(
+                point(origin.x, origin.y + ep.y),
+                size(ep.x.max(px(2.)), line_height),
+            );
+            window.paint_quad(fill(last, rgb(color)));
         }
     }
 }
