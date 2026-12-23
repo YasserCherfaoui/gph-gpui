@@ -610,6 +610,7 @@ impl GrapheneApp {
             ("new", "New Note", "Cmd+N"),
             ("daily", "Open Daily Note", "Cmd+D"),
             ("save", "Save Active Note", "Cmd+S"),
+            ("export-html", "Export Note as HTML", ""),
             ("close-tab", "Close Active Tab", "Cmd+W"),
             ("back", "Navigate Back", "Cmd+["),
             ("forward", "Navigate Forward", "Cmd+]"),
@@ -643,6 +644,7 @@ impl GrapheneApp {
             }
             "daily" => self.open_daily_note(),
             "save" => self.save_active_note(),
+            "export-html" => self.export_active_note_html(),
             "close-tab" => {
                 if let Some(p) = self.active_path.clone() {
                     self.close_tab(&p);
@@ -711,6 +713,43 @@ impl GrapheneApp {
         self.last_edit_at = None;
         self.reload_metadata();
         self.status = format!("Saved {path}");
+    }
+
+    pub(crate) fn export_active_note_html(&mut self) {
+        let Some(rel) = self.active_path.clone() else {
+            self.status = "No active note to export".to_string();
+            return;
+        };
+        let title = rel
+            .rsplit('/')
+            .next()
+            .unwrap_or(&rel)
+            .trim_end_matches(".md");
+        let safe_name: String = title
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let html = gph_core::export_note_html(title, &self.buffer.to_markdown(), self.dark_mode);
+        let exports_dir = self.vault.root().join("exports");
+        if let Err(err) = fs::create_dir_all(&exports_dir) {
+            self.status = format!("Export dir error: {err}");
+            return;
+        }
+        let out_path = exports_dir.join(format!("{safe_name}.html"));
+        match fs::write(&out_path, html) {
+            Ok(()) => {
+                self.status = format!("Exported HTML → exports/{safe_name}.html");
+            }
+            Err(err) => {
+                self.status = format!("Export error: {err}");
+            }
+        }
     }
 
     pub(crate) fn open_daily_note(&mut self) {
@@ -1257,6 +1296,25 @@ impl GrapheneApp {
             return;
         }
 
+        // Global Escape dismissal stack: context menu -> modals -> find bar.
+        if ks.key.as_str() == "escape" && !cmd_or_ctrl {
+            if self.context_menu.take().is_some() {
+                cx.notify();
+                return;
+            }
+            if self.show_settings {
+                self.show_settings = false;
+                self.focus_area = FocusArea::Editor;
+                cx.notify();
+                return;
+            }
+            if self.show_graph {
+                self.show_graph = false;
+                cx.notify();
+                return;
+            }
+        }
+
         // Mermaid fullscreen viewer keyboard shortcuts take priority while open.
         if let Some(ref mut modal) = self.mermaid_modal {
             match ks.key.as_str() {
@@ -1725,6 +1783,10 @@ impl Render for GrapheneApp {
             }))
             .on_action(cx.listener(|this, _: &crate::menu::SaveNote, _, cx| {
                 this.save_active_note();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &crate::menu::ExportHtml, _, cx| {
+                this.export_active_note_html();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &crate::menu::FindInNote, _, cx| {

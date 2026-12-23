@@ -7,6 +7,7 @@ actions!(
         DailyNote,
         OpenVault,
         SaveNote,
+        ExportHtml,
         FindInNote,
         ToggleLeft,
         ToggleRight,
@@ -35,6 +36,7 @@ pub fn install_app_menus(cx: &mut App) {
             MenuItem::action("Open Vault…", OpenVault),
             MenuItem::separator(),
             MenuItem::action("Save", SaveNote),
+            MenuItem::action("Export Note as HTML…", ExportHtml),
         ]),
         Menu::new("Edit").items(vec![MenuItem::action("Find in Note…", FindInNote)]),
         Menu::new("View").items(vec![

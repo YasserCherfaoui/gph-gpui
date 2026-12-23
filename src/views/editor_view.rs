@@ -377,18 +377,90 @@ impl GrapheneApp {
                                     .text_color(rgb(pal.text))
                                     .child(SharedString::from(format!("☐  {rest}")))
                                     .into_any_element()
-                            } else {
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .whitespace_normal()
-                                    .text_color(rgb(color))
-                                    .child(SharedString::from(if line.is_empty() {
-                                        " ".to_string()
+                            } else if let Some(inner) = t
+                                .strip_prefix("![[")
+                                .and_then(|s| s.strip_suffix("]]"))
+                            {
+                                let target = inner
+                                    .split('|')
+                                    .next()
+                                    .unwrap_or(inner)
+                                    .split('#')
+                                    .next()
+                                    .unwrap_or(inner)
+                                    .trim();
+                                let active_rel = self.active_path.as_deref().unwrap_or("");
+                                if gph_core::classify_embed(target) == gph_core::EmbedKind::Image {
+                                    if let Some(abs) =
+                                        gph_core::resolve_embed_path(&self.vault, active_rel, target)
+                                    {
+                                        let (iw, ih) = crate::media::probe_image_dimensions(&abs)
+                                            .map(|(w, h)| {
+                                                crate::media::fit_image_size(
+                                                    w as f32,
+                                                    h as f32,
+                                                    360.0,
+                                                )
+                                            })
+                                            .unwrap_or((320.0, 180.0));
+                                        div()
+                                            .self_start()
+                                            .p_1()
+                                            .rounded_md()
+                                            .bg(rgb(pal.bg_elev))
+                                            .border_1()
+                                            .border_color(rgb(pal.border))
+                                            .child(
+                                                gpui::img(abs)
+                                                    .w(px(iw))
+                                                    .h(px(ih))
+                                                    .object_fit(gpui::ObjectFit::Contain),
+                                            )
+                                            .into_any_element()
                                     } else {
-                                        line.clone()
-                                    }))
-                                    .into_any_element()
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(pal.muted))
+                                            .child(SharedString::from(format!(
+                                                "Image not found: {target}"
+                                            )))
+                                            .into_any_element()
+                                    }
+                                } else {
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(pal.accent))
+                                        .child(SharedString::from(format!("↗ {target}")))
+                                        .into_any_element()
+                                }
+                            } else {
+                                let runs = code_runs_map
+                                    .get(&row_idx)
+                                    .cloned()
+                                    .unwrap_or_else(|| {
+                                        build_markdown_runs(line, &pal, self.dark_mode)
+                                    });
+                                editor_element::EditorLineElement {
+                                    row: row_idx,
+                                    text: line.clone(),
+                                    font_family: mono_family,
+                                    font_size: px(self.font_size),
+                                    line_height: line_height_px,
+                                    text_color: color,
+                                    runs,
+                                    selection_color: 0x2a4a82,
+                                    match_color,
+                                    active_match_color,
+                                    match_ranges: Vec::new(),
+                                    active_match_range: None,
+                                    cursor_color: pal.accent,
+                                    cursor_visible: false,
+                                    selection: None,
+                                    cursor_col: None,
+                                    rtl,
+                                    cache: self.editor_layout_cache.clone(),
+                                }
+                                .into_any_element()
                             }
                         } else {
                             let runs = code_runs_map
