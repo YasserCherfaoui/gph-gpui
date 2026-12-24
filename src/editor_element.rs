@@ -388,7 +388,7 @@ fn build_gpui_runs(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_char_range_quads(
+pub(crate) fn paint_char_range_quads(
     text: &str,
     start_col: usize,
     end_col: usize,
@@ -448,4 +448,159 @@ fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
         idx -= 1;
     }
     idx
+}
+
+/// Read-only selectable shaped-text element for Preview mode, reusing the editor's
+/// `shape_text` + `WrappedLine` hit-testing and quad selection painter.
+pub struct SelectableTextElement {
+    pub key: usize,
+    pub text: String,
+    pub font_family: SharedString,
+    pub font_size: Pixels,
+    pub line_height: Pixels,
+    pub text_color: u32,
+    pub selection_color: u32,
+    pub selection: Option<(usize, usize)>,
+    pub rtl: bool,
+    pub cache: EditorLayoutCache,
+}
+
+impl Element for SelectableTextElement {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<EditorLinePrepaint>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = gpui::relative(1.0).into();
+        let line_height = self.line_height;
+        let font_size = self.font_size;
+        let text = if self.text.is_empty() {
+            " ".to_string()
+        } else {
+            self.text.clone()
+        };
+        let runs = build_gpui_runs(&text, &[], self.font_family.clone(), self.text_color);
+        let layout_id = window.request_measured_layout(style, {
+            let text_system = window.text_system().clone();
+            move |known_dimensions, available_space, _window, _cx| {
+                let wrap_width = known_dimensions.width.or(match available_space.width {
+                    gpui::AvailableSpace::Definite(w) => Some(w),
+                    _ => None,
+                });
+                let max_w = wrap_width.map(|w| w.max(px(40.)));
+                let shaped = text_system
+                    .shape_text(
+                        SharedString::from(text.clone()),
+                        font_size,
+                        &runs,
+                        max_w,
+                        None,
+                    )
+                    .ok()
+                    .and_then(|mut lines| lines.drain(..).next());
+                if let Some(wl) = shaped {
+                    let sz = wl.size(line_height);
+                    size(max_w.unwrap_or(sz.width), sz.height.max(line_height))
+                } else {
+                    size(max_w.unwrap_or(px(100.)), line_height)
+                }
+            }
+        });
+        (layout_id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+        let display_text = if self.text.is_empty() {
+            " ".to_string()
+        } else {
+            self.text.clone()
+        };
+        let runs = build_gpui_runs(&display_text, &[], self.font_family.clone(), self.text_color);
+        let wrap_w = bounds.size.width.max(px(40.));
+        let wrapped = window
+            .text_system()
+            .shape_text(
+                SharedString::from(display_text),
+                self.font_size,
+                &runs,
+                Some(wrap_w),
+                None,
+            )
+            .ok()
+            .and_then(|mut lines| lines.drain(..).next())?;
+
+        self.cache.0.borrow_mut().insert(
+            self.key,
+            RowLayout {
+                bounds,
+                line_height: self.line_height,
+                text: self.text.clone(),
+                layout: (*wrapped).clone(),
+            },
+        );
+        Some(EditorLinePrepaint { wrapped, bounds })
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(state) = prepaint.as_ref() else {
+            return;
+        };
+        if let Some((sc, ec)) = self.selection {
+            paint_char_range_quads(
+                &self.text,
+                sc,
+                ec,
+                &state.wrapped,
+                state.bounds.origin,
+                state.bounds.size.width,
+                self.line_height,
+                self.selection_color,
+                window,
+            );
+        }
+        let align = if self.rtl {
+            TextAlign::Right
+        } else {
+            TextAlign::Left
+        };
+        let _ = state.wrapped.paint(
+            state.bounds.origin,
+            self.line_height,
+            align,
+            Some(state.bounds),
+            window,
+            cx,
+        );
+    }
 }

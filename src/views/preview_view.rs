@@ -2,13 +2,14 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use gpui::{
-    div, img, prelude::*, px, rgb, Context, FontWeight, Image, ImageFormat, ObjectFit,
-    SharedString,
+    div, img, prelude::*, px, rgb, ClipboardItem, Context, FontWeight, Image, ImageFormat,
+    ObjectFit, SharedString,
 };
 use gph_core::{classify_embed, resolve_embed_path, resolve_transclusion, EmbedKind};
 
-use crate::app::{GrapheneApp, MermaidModalState, ScrollDragTarget};
+use crate::app::{FocusArea, GrapheneApp, MermaidModalState, PreviewSelection, ScrollDragTarget};
 use crate::editor::is_rtl_line;
+use crate::editor_element::SelectableTextElement;
 use crate::media::{fit_image_size, parse_svg_dims, probe_image_dimensions};
 use crate::preview::{self, parse_preview_blocks, InlineSpan, PreviewBlock};
 use crate::theme::{
@@ -43,39 +44,184 @@ impl GrapheneApp {
             .children(blocks.into_iter().enumerate().map(|(idx, block)| match block {
                 PreviewBlock::Heading { level, text } => {
                     let rtl = is_rtl_line(&text);
-                    let el = div()
+                    let sel = self
+                        .preview_selection
+                        .as_ref()
+                        .filter(|s| s.block_idx == idx)
+                        .and_then(|s| s.range());
+                    let h_size = match level {
+                        1 => self.font_size * 1.6,
+                        2 => self.font_size * 1.35,
+                        _ => self.font_size * 1.15,
+                    };
+                    let txt_for_down = text.clone();
+                    let txt_for_move = text.clone();
+                    let fg = if level <= 2 { pal.text } else { pal.accent };
+                    div()
+                        .id(("pv-h", idx))
                         .w_full()
                         .min_w_0()
-                        .whitespace_normal()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(if level <= 2 { pal.text } else { pal.accent }))
-                        .when(rtl, |d| d.flex().justify_end())
-                        .child(SharedString::from(text));
-                    match level {
-                        1 => el.text_2xl().mt_2(),
-                        2 => el.text_xl().mt_2(),
-                        _ => el.text_lg().mt_1(),
-                    }
-                    .into_any_element()
+                        .mt_2()
+                        .cursor_text()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                this.focus_area = FocusArea::Preview;
+                                this.preview_selecting = true;
+                                let col = this
+                                    .preview_layout_cache
+                                    .col_for_position(idx, ev.position)
+                                    .unwrap_or(0);
+                                this.preview_selection = Some(PreviewSelection {
+                                    block_idx: idx,
+                                    anchor_col: col,
+                                    cursor_col: col,
+                                    text: txt_for_down.clone(),
+                                });
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(
+                            move |this, ev: &gpui::MouseMoveEvent, _, cx| {
+                                if this.preview_selecting
+                                    && ev.pressed_button == Some(gpui::MouseButton::Left)
+                                {
+                                    let col = this
+                                        .preview_layout_cache
+                                        .col_for_position(idx, ev.position)
+                                        .unwrap_or(txt_for_move.chars().count());
+                                    if let Some(ref mut ps) = this.preview_selection {
+                                        if ps.block_idx == idx {
+                                            ps.cursor_col = col;
+                                            cx.notify();
+                                        }
+                                    }
+                                }
+                            },
+                        ))
+                        .child(SelectableTextElement {
+                            key: idx,
+                            text,
+                            font_family: SharedString::from(
+                                if self.theme_config.typography.font_sans.trim().is_empty() {
+                                    "Helvetica Neue".to_string()
+                                } else {
+                                    self.theme_config.typography.font_sans.clone()
+                                },
+                            ),
+                            font_size: px(h_size),
+                            line_height: px(h_size * 1.35),
+                            text_color: fg,
+                            selection_color: 0x2a4a82,
+                            selection: sel,
+                            rtl,
+                            cache: self.preview_layout_cache.clone(),
+                        })
+                        .into_any_element()
                 }
                 PreviewBlock::Paragraph { spans } => {
+                    let has_interactive = spans.iter().any(|s| {
+                        matches!(
+                            s,
+                            InlineSpan::WikiLink { .. } | InlineSpan::FootnoteRef(_)
+                        )
+                    });
                     let plain = preview::spans_to_plain(&spans);
                     let rtl = is_rtl_line(&plain);
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1()
-                        .when(rtl, |d| d.justify_end())
-                        .children(render_inline_spans(spans, idx * 1000, cx))
-                        .into_any_element()
+                    if !has_interactive {
+                        let sel = self
+                            .preview_selection
+                            .as_ref()
+                            .filter(|s| s.block_idx == idx)
+                            .and_then(|s| s.range());
+                        let txt_for_down = plain.clone();
+                        let txt_for_move = plain.clone();
+                        div()
+                            .id(("pv-p", idx))
+                            .w_full()
+                            .min_w_0()
+                            .cursor_text()
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    this.focus_area = FocusArea::Preview;
+                                    this.preview_selecting = true;
+                                    let col = this
+                                        .preview_layout_cache
+                                        .col_for_position(idx, ev.position)
+                                        .unwrap_or(0);
+                                    this.preview_selection = Some(PreviewSelection {
+                                        block_idx: idx,
+                                        anchor_col: col,
+                                        cursor_col: col,
+                                        text: txt_for_down.clone(),
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(
+                                move |this, ev: &gpui::MouseMoveEvent, _, cx| {
+                                    if this.preview_selecting
+                                        && ev.pressed_button == Some(gpui::MouseButton::Left)
+                                    {
+                                        let col = this
+                                            .preview_layout_cache
+                                            .col_for_position(idx, ev.position)
+                                            .unwrap_or(txt_for_move.chars().count());
+                                        if let Some(ref mut ps) = this.preview_selection {
+                                            if ps.block_idx == idx {
+                                                ps.cursor_col = col;
+                                                cx.notify();
+                                            }
+                                        }
+                                    }
+                                },
+                            ))
+                            .child(SelectableTextElement {
+                                key: idx,
+                                text: plain,
+                                font_family: SharedString::from(
+                                    if self.theme_config.typography.font_sans.trim().is_empty() {
+                                        "Helvetica Neue".to_string()
+                                    } else {
+                                        self.theme_config.typography.font_sans.clone()
+                                    },
+                                ),
+                                font_size: px(self.font_size),
+                                line_height: px(
+                                    (self.font_size * self.theme_config.typography.line_height)
+                                        .max(18.0),
+                                ),
+                                text_color: pal.text,
+                                selection_color: 0x2a4a82,
+                                selection: sel,
+                                rtl,
+                                cache: self.preview_layout_cache.clone(),
+                            })
+                            .into_any_element()
+                    } else {
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .when(rtl, |d| d.justify_end())
+                            .children(render_inline_spans(spans, idx * 1000, cx))
+                            .into_any_element()
+                    }
                 }
                 PreviewBlock::CodeBlock { lang, text } => {
                     let highlighted = gph_core::highlight_code(&lang, &text, self.dark_mode);
                     let code_bg = if self.dark_mode { CODE_BG } else { 0xf4f6fa };
                     let border_col = if self.dark_mode { BORDER } else { 0xd5dce8 };
+                    let copy_text = text.clone();
+                    let header_lang = if lang.is_empty() {
+                        "code".to_string()
+                    } else {
+                        lang
+                    };
                     div()
                         .p_3()
                         .rounded_md()
@@ -87,15 +233,40 @@ impl GrapheneApp {
                         .flex()
                         .flex_col()
                         .gap_0p5()
-                        .when(!lang.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(MUTED))
-                                    .mb_1()
-                                    .child(SharedString::from(lang)),
-                            )
-                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .mb_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .child(SharedString::from(header_lang)),
+                                )
+                                .child(
+                                    div()
+                                        .id(("pv-code-copy", idx))
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgb(pal.bg_hover))
+                                        .text_xs()
+                                        .text_color(rgb(pal.text))
+                                        .cursor_pointer()
+                                        .hover(|s| s.text_color(rgb(pal.accent)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_text.clone(),
+                                            ));
+                                            this.status = "Copied code block".to_string();
+                                            cx.notify();
+                                        }))
+                                        .child("Copy"),
+                                ),
+                        )
                         .children(highlighted.into_iter().map(|line_spans| {
                             div()
                                 .flex()

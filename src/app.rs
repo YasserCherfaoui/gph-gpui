@@ -31,6 +31,7 @@ use crate::workspace::{save_last_vault_path, spawn_vault_watcher};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FocusArea {
     Editor,
+    Preview,
     Search,
     FindQuery,
     FindReplace,
@@ -107,6 +108,33 @@ pub(crate) struct MermaidModalState {
 }
 
 
+#[derive(Debug, Clone)]
+pub(crate) struct PreviewSelection {
+    pub(crate) block_idx: usize,
+    pub(crate) anchor_col: usize,
+    pub(crate) cursor_col: usize,
+    pub(crate) text: String,
+}
+
+impl PreviewSelection {
+    pub(crate) fn range(&self) -> Option<(usize, usize)> {
+        if self.anchor_col == self.cursor_col {
+            None
+        } else if self.anchor_col < self.cursor_col {
+            Some((self.anchor_col, self.cursor_col))
+        } else {
+            Some((self.cursor_col, self.anchor_col))
+        }
+    }
+
+    pub(crate) fn selected_text(&self) -> Option<String> {
+        let (s, e) = self.range()?;
+        let sb = self.text.char_indices().nth(s).map(|(i, _)| i).unwrap_or(self.text.len());
+        let eb = self.text.char_indices().nth(e).map(|(i, _)| i).unwrap_or(self.text.len());
+        Some(self.text[sb..eb].to_string())
+    }
+}
+
 pub struct GrapheneApp {
     pub(crate) vault: Vault,
     pub(crate) index: Index,
@@ -161,6 +189,9 @@ pub struct GrapheneApp {
     pub(crate) is_selecting_text: bool,
     pub(crate) ime_marked_range: Option<std::ops::Range<usize>>,
     pub(crate) editor_layout_cache: editor_element::EditorLayoutCache,
+    pub(crate) preview_layout_cache: editor_element::EditorLayoutCache,
+    pub(crate) preview_selection: Option<PreviewSelection>,
+    pub(crate) preview_selecting: bool,
     pub(crate) editor_scroll: gpui::ScrollHandle,
     pub(crate) preview_scroll: gpui::ScrollHandle,
     pub(crate) sidebar_scroll: gpui::ScrollHandle,
@@ -247,6 +278,9 @@ impl GrapheneApp {
             is_selecting_text: false,
             ime_marked_range: None,
             editor_layout_cache: editor_element::EditorLayoutCache::new(),
+            preview_layout_cache: editor_element::EditorLayoutCache::new(),
+            preview_selection: None,
+            preview_selecting: false,
             editor_scroll: gpui::ScrollHandle::new(),
             preview_scroll: gpui::ScrollHandle::new(),
             sidebar_scroll: gpui::ScrollHandle::new(),
@@ -1259,6 +1293,18 @@ impl GrapheneApp {
                     cx.notify();
                     return;
                 }
+                "c" if self.focus_area == FocusArea::Preview => {
+                    if let Some(txt) = self
+                        .preview_selection
+                        .as_ref()
+                        .and_then(|s| s.selected_text())
+                    {
+                        cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                        self.status = "Copied selection from Preview".to_string();
+                        cx.notify();
+                    }
+                    return;
+                }
                 "c" if self.focus_area == FocusArea::Editor => {
                     if let Some(selected) = self.buffer.selected_text() {
                         cx.write_to_clipboard(ClipboardItem::new_string(selected));
@@ -1414,6 +1460,11 @@ impl GrapheneApp {
         }
 
         match self.focus_area {
+            FocusArea::Preview => {
+                if ks.key.as_str() == "escape" {
+                    self.preview_selection = None;
+                }
+            }
             FocusArea::FindQuery => {
                 let cur = self.find_query.clone();
                 let (next, act) = self.apply_input_key(FocusArea::FindQuery, &cur, ks, cx);
@@ -1941,6 +1992,9 @@ impl Render for GrapheneApp {
                     }
                     if changed {
                         cx.notify();
+                    }
+                    if this.preview_selecting {
+                        this.preview_selecting = false;
                     }
                 }),
             )
