@@ -7,6 +7,7 @@ mod menu;
 mod modals;
 mod preview;
 mod syntax;
+mod text_input;
 mod theme;
 mod views;
 mod widgets;

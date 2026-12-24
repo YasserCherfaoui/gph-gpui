@@ -150,6 +150,9 @@ pub struct GrapheneApp {
     pub(crate) find_query: String,
     pub(crate) find_replace: String,
     pub(crate) find_match_idx: usize,
+    pub(crate) input_focus: Option<FocusArea>,
+    pub(crate) input_cursor: usize,
+    pub(crate) input_anchor: Option<usize>,
     pub(crate) ac_selected: usize,
     pub(crate) last_edit_at: Option<Instant>,
     pub(crate) view_mode: ViewMode,
@@ -228,6 +231,9 @@ impl GrapheneApp {
             find_query: String::new(),
             find_replace: String::new(),
             find_match_idx: 0,
+            input_focus: None,
+            input_cursor: 0,
+            input_anchor: None,
             ac_selected: 0,
             last_edit_at: None,
             view_mode: ViewMode::Split,
@@ -971,6 +977,38 @@ impl GrapheneApp {
             .collect()
     }
 
+    pub(crate) fn input_state_for(
+        &self,
+        area: FocusArea,
+        value: &str,
+    ) -> crate::text_input::TextInputState {
+        let len = value.chars().count();
+        if self.input_focus == Some(area) {
+            crate::text_input::TextInputState {
+                value: value.to_string(),
+                cursor: self.input_cursor.min(len),
+                anchor: self.input_anchor.map(|a| a.min(len)),
+            }
+        } else {
+            crate::text_input::TextInputState::from_value(value)
+        }
+    }
+
+    fn apply_input_key(
+        &mut self,
+        area: FocusArea,
+        field_value: &str,
+        ks: &gpui::Keystroke,
+        cx: &mut Context<Self>,
+    ) -> (String, crate::text_input::TextInputAction) {
+        let mut st = self.input_state_for(area, field_value);
+        let action = crate::text_input::handle_text_input_key(&mut st, ks, cx);
+        self.input_focus = Some(area);
+        self.input_cursor = st.cursor;
+        self.input_anchor = st.anchor;
+        (st.value, action)
+    }
+
     pub(crate) fn mark_edited(&mut self) {
         if self.buffer.dirty {
             self.last_edit_at = Some(Instant::now());
@@ -1345,57 +1383,55 @@ impl GrapheneApp {
         }
 
         match self.focus_area {
-            FocusArea::FindQuery => match ks.key.as_str() {
-                "escape" => {
-                    self.find_open = false;
-                    self.focus_area = FocusArea::Editor;
-                }
-                "tab" => self.focus_area = FocusArea::FindReplace,
-                "backspace" => {
-                    self.find_query.pop();
-                    self.find_match_idx = 0;
-                }
-                "enter" => {
-                    self.jump_to_find_match(if shift { -1 } else { 1 });
-                }
-                _ => {
-                    if let Some(ch) = ks.key_char.as_deref() {
-                        self.find_query.push_str(ch);
+            FocusArea::FindQuery => {
+                let cur = self.find_query.clone();
+                let (next, act) = self.apply_input_key(FocusArea::FindQuery, &cur, ks, cx);
+                match act {
+                    crate::text_input::TextInputAction::Cancel => {
+                        self.find_open = false;
+                        self.focus_area = FocusArea::Editor;
+                    }
+                    crate::text_input::TextInputAction::Tab => {
+                        self.focus_area = FocusArea::FindReplace;
+                    }
+                    crate::text_input::TextInputAction::Submit => {
+                        self.jump_to_find_match(if shift { -1 } else { 1 });
+                    }
+                    crate::text_input::TextInputAction::Changed => {
+                        self.find_query = next;
                         self.find_match_idx = 0;
                         self.jump_to_find_match(0);
                     }
+                    _ => {}
                 }
-            },
-            FocusArea::FindReplace => match ks.key.as_str() {
-                "escape" => {
-                    self.find_open = false;
-                    self.focus_area = FocusArea::Editor;
-                }
-                "tab" => self.focus_area = FocusArea::FindQuery,
-                "backspace" => {
-                    self.find_replace.pop();
-                }
-                "enter" => {
-                    let matches = self.buffer.find_matches(&self.find_query);
-                    if let Some(&(row, sc, ec)) = matches.get(self.find_match_idx) {
-                        let repl = self.find_replace.clone();
-                        self.buffer.replace_match(row, sc, ec, &repl);
-                        self.mark_edited();
-                        self.jump_to_find_match(0);
+            }
+            FocusArea::FindReplace => {
+                let cur = self.find_replace.clone();
+                let (next, act) = self.apply_input_key(FocusArea::FindReplace, &cur, ks, cx);
+                match act {
+                    crate::text_input::TextInputAction::Cancel => {
+                        self.find_open = false;
+                        self.focus_area = FocusArea::Editor;
                     }
-                }
-                _ => {
-                    if let Some(ch) = ks.key_char.as_deref() {
-                        self.find_replace.push_str(ch);
+                    crate::text_input::TextInputAction::Tab => {
+                        self.focus_area = FocusArea::FindQuery;
                     }
+                    crate::text_input::TextInputAction::Submit => {
+                        let matches = self.buffer.find_matches(&self.find_query);
+                        if let Some(&(row, sc, ec)) = matches.get(self.find_match_idx) {
+                            let repl = self.find_replace.clone();
+                            self.buffer.replace_match(row, sc, ec, &repl);
+                            self.mark_edited();
+                            self.jump_to_find_match(0);
+                        }
+                    }
+                    crate::text_input::TextInputAction::Changed => {
+                        self.find_replace = next;
+                    }
+                    _ => {}
                 }
-            },
+            }
             FocusArea::Search => match ks.key.as_str() {
-                "escape" => self.focus_area = FocusArea::Editor,
-                "backspace" => {
-                    self.search_query.pop();
-                    self.update_search();
-                }
                 "down" => {
                     if !self.search_hits.is_empty() {
                         self.search_selected =
@@ -1405,101 +1441,95 @@ impl GrapheneApp {
                 "up" => {
                     self.search_selected = self.search_selected.saturating_sub(1);
                 }
-                "enter" => {
-                    if let Some(hit) = self
-                        .search_hits
-                        .get(self.search_selected)
-                        .map(|h| h.path.clone())
-                    {
-                        self.open_note(&hit);
-                    } else {
+                _ => {
+                    let cur = self.search_query.clone();
+                    let (next, act) = self.apply_input_key(FocusArea::Search, &cur, ks, cx);
+                    match act {
+                        crate::text_input::TextInputAction::Cancel => {
+                            self.focus_area = FocusArea::Editor;
+                        }
+                        crate::text_input::TextInputAction::Submit => {
+                            if let Some(hit) = self
+                                .search_hits
+                                .get(self.search_selected)
+                                .map(|h| h.path.clone())
+                            {
+                                self.open_note(&hit);
+                            } else {
+                                self.focus_area = FocusArea::Editor;
+                            }
+                        }
+                        crate::text_input::TextInputAction::Changed => {
+                            self.search_query = next;
+                            self.update_search();
+                        }
+                        _ => {}
+                    }
+                }
+            },
+            FocusArea::NewNote => {
+                let cur = self.new_note_title.clone();
+                let (next, act) = self.apply_input_key(FocusArea::NewNote, &cur, ks, cx);
+                match act {
+                    crate::text_input::TextInputAction::Cancel => {
+                        self.new_note_title.clear();
                         self.focus_area = FocusArea::Editor;
                     }
+                    crate::text_input::TextInputAction::Submit => self.create_note_from_input(),
+                    crate::text_input::TextInputAction::Changed => self.new_note_title = next,
+                    _ => {}
                 }
-                _ => {
-                    if let Some(ch) = ks.key_char.as_deref() {
-                        self.search_query.push_str(ch);
-                        self.update_search();
+            }
+            FocusArea::RenameNote => {
+                let cur = self.rename_input.clone();
+                let (next, act) = self.apply_input_key(FocusArea::RenameNote, &cur, ks, cx);
+                match act {
+                    crate::text_input::TextInputAction::Cancel => {
+                        self.rename_input.clear();
+                        self.focus_area = FocusArea::Editor;
                     }
+                    crate::text_input::TextInputAction::Submit => self.rename_active_note(),
+                    crate::text_input::TextInputAction::Changed => self.rename_input = next,
+                    _ => {}
                 }
-            },
-            FocusArea::NewNote => match ks.key.as_str() {
-                "escape" => {
-                    self.new_note_title.clear();
-                    self.focus_area = FocusArea::Editor;
-                }
-                "backspace" => {
-                    self.new_note_title.pop();
-                }
-                "enter" => self.create_note_from_input(),
-                _ => {
-                    if let Some(ch) = ks.key_char.as_deref() {
-                        self.new_note_title.push_str(ch);
+            }
+            FocusArea::SettingsPresetName => {
+                let cur = self.new_preset_name.clone();
+                let (next, act) =
+                    self.apply_input_key(FocusArea::SettingsPresetName, &cur, ks, cx);
+                match act {
+                    crate::text_input::TextInputAction::Cancel => {
+                        self.focus_area = FocusArea::Editor;
                     }
+                    crate::text_input::TextInputAction::Submit => self.save_new_preset(),
+                    crate::text_input::TextInputAction::Changed => self.new_preset_name = next,
+                    _ => {}
                 }
-            },
-            FocusArea::RenameNote => match ks.key.as_str() {
-                "escape" => {
-                    self.rename_input.clear();
-                    self.focus_area = FocusArea::Editor;
-                }
-                "backspace" => {
-                    self.rename_input.pop();
-                }
-                "enter" => self.rename_active_note(),
-                _ => {
-                    if let Some(ch) = ks.key_char.as_deref() {
-                        self.rename_input.push_str(ch);
+            }
+            FocusArea::SettingsColor(token) => {
+                let cur = self.settings_color_input.clone();
+                let (next, act) =
+                    self.apply_input_key(FocusArea::SettingsColor(token), &cur, ks, cx);
+                match act {
+                    crate::text_input::TextInputAction::Cancel
+                    | crate::text_input::TextInputAction::Submit => {
+                        self.focus_area = FocusArea::Editor;
                     }
-                }
-            },
-            FocusArea::SettingsPresetName => match ks.key.as_str() {
-                "escape" => self.focus_area = FocusArea::Editor,
-                "backspace" => {
-                    self.new_preset_name.pop();
-                }
-                "enter" => self.save_new_preset(),
-                _ => {
-                    if let Some(ch) = ks.key_char.as_deref() {
-                        self.new_preset_name.push_str(ch);
+                    crate::text_input::TextInputAction::Changed => {
+                        let clipped: String = next.chars().take(7).collect();
+                        self.settings_color_input = clipped.clone();
+                        let pal_mut = match self.theme_config.mode {
+                            ThemeMode::Dark => &mut self.theme_config.dark,
+                            ThemeMode::Light => &mut self.theme_config.light,
+                        };
+                        *token.get_mut(pal_mut) = clipped;
                     }
+                    _ => {}
                 }
-            },
-            FocusArea::SettingsColor(token) => match ks.key.as_str() {
-                "escape" | "enter" => {
-                    self.focus_area = FocusArea::Editor;
-                }
-                "backspace" => {
-                    self.settings_color_input.pop();
-                    let val = self.settings_color_input.clone();
-                    let pal_mut = match self.theme_config.mode {
-                        ThemeMode::Dark => &mut self.theme_config.dark,
-                        ThemeMode::Light => &mut self.theme_config.light,
-                    };
-                    *token.get_mut(pal_mut) = val;
-                }
-                _ => {
-                    if let Some(ch) = ks.key_char.as_deref() {
-                        if self.settings_color_input.len() < 7 {
-                            self.settings_color_input.push_str(ch);
-                            let val = self.settings_color_input.clone();
-                            let pal_mut = match self.theme_config.mode {
-                                ThemeMode::Dark => &mut self.theme_config.dark,
-                                ThemeMode::Light => &mut self.theme_config.light,
-                            };
-                            *token.get_mut(pal_mut) = val;
-                        }
-                    }
-                }
-            },
+            }
             FocusArea::CommandPalette => {
                 let items = self.command_palette_items();
                 match ks.key.as_str() {
-                    "escape" => self.focus_area = FocusArea::Editor,
-                    "backspace" => {
-                        self.palette_query.pop();
-                        self.palette_selected = 0;
-                    }
                     "down" => {
                         if !items.is_empty() {
                             self.palette_selected = (self.palette_selected + 1) % items.len();
@@ -1514,18 +1544,27 @@ impl GrapheneApp {
                             };
                         }
                     }
-                    "enter" => {
-                        if let Some((id, _, _)) = items.get(self.palette_selected) {
-                            let action = *id;
-                            self.execute_palette_action(action);
-                        } else {
-                            self.focus_area = FocusArea::Editor;
-                        }
-                    }
                     _ => {
-                        if let Some(ch) = ks.key_char.as_deref() {
-                            self.palette_query.push_str(ch);
-                            self.palette_selected = 0;
+                        let cur = self.palette_query.clone();
+                        let (next, act) =
+                            self.apply_input_key(FocusArea::CommandPalette, &cur, ks, cx);
+                        match act {
+                            crate::text_input::TextInputAction::Cancel => {
+                                self.focus_area = FocusArea::Editor;
+                            }
+                            crate::text_input::TextInputAction::Submit => {
+                                if let Some((id, _, _)) = items.get(self.palette_selected) {
+                                    let action = *id;
+                                    self.execute_palette_action(action);
+                                } else {
+                                    self.focus_area = FocusArea::Editor;
+                                }
+                            }
+                            crate::text_input::TextInputAction::Changed => {
+                                self.palette_query = next;
+                                self.palette_selected = 0;
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -1533,11 +1572,6 @@ impl GrapheneApp {
             FocusArea::QuickSwitcher => {
                 let hits = self.switcher_results();
                 match ks.key.as_str() {
-                    "escape" => self.focus_area = FocusArea::Editor,
-                    "backspace" => {
-                        self.switcher_query.pop();
-                        self.switcher_selected = 0;
-                    }
                     "down" => {
                         if !hits.is_empty() {
                             self.switcher_selected =
@@ -1547,18 +1581,28 @@ impl GrapheneApp {
                     "up" => {
                         self.switcher_selected = self.switcher_selected.saturating_sub(1);
                     }
-                    "enter" => {
-                        if let Some(target) = hits.get(self.switcher_selected).map(|n| n.path.clone())
-                        {
-                            self.open_note(&target);
-                        } else {
-                            self.focus_area = FocusArea::Editor;
-                        }
-                    }
                     _ => {
-                        if let Some(ch) = ks.key_char.as_deref() {
-                            self.switcher_query.push_str(ch);
-                            self.switcher_selected = 0;
+                        let cur = self.switcher_query.clone();
+                        let (next, act) =
+                            self.apply_input_key(FocusArea::QuickSwitcher, &cur, ks, cx);
+                        match act {
+                            crate::text_input::TextInputAction::Cancel => {
+                                self.focus_area = FocusArea::Editor;
+                            }
+                            crate::text_input::TextInputAction::Submit => {
+                                if let Some(target) =
+                                    hits.get(self.switcher_selected).map(|n| n.path.clone())
+                                {
+                                    self.open_note(&target);
+                                } else {
+                                    self.focus_area = FocusArea::Editor;
+                                }
+                            }
+                            crate::text_input::TextInputAction::Changed => {
+                                self.switcher_query = next;
+                                self.switcher_selected = 0;
+                            }
+                            _ => {}
                         }
                     }
                 }

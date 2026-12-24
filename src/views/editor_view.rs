@@ -5,7 +5,7 @@ use crate::editor::is_rtl_line;
 use crate::editor_element;
 use crate::syntax::{build_fenced_code_runs, build_markdown_runs};
 use crate::theme::{Palette, ACCENT, QUOTE_COLOR};
-use crate::widgets::{action_btn, field_box, scrollbar_overlay};
+use crate::widgets::{action_btn, scrollbar_overlay};
 
 impl GrapheneApp {
     fn editor_col_from_x(&self, x: f32) -> usize {
@@ -69,21 +69,22 @@ impl GrapheneApp {
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .child(
-                            field_box(pal, self.focus_area == FocusArea::FindQuery)
-                                .id("find-query-box")
-                                .w(px(180.))
-                                .cursor_text()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.focus_area = FocusArea::FindQuery;
-                                    cx.notify();
-                                }))
-                                .child(SharedString::from(if self.find_query.is_empty() {
-                                    "Find in note…".to_string()
-                                } else {
-                                    self.find_query.clone()
-                                })),
-                        )
+                        .child({
+                            let q_state = self.input_state_for(FocusArea::FindQuery, &self.find_query);
+                            crate::text_input::render_text_input(
+                                &q_state,
+                                "Find in note…",
+                                pal,
+                                self.focus_area == FocusArea::FindQuery,
+                            )
+                            .id("find-query-box")
+                            .w(px(180.))
+                            .cursor_text()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.focus_area = FocusArea::FindQuery;
+                                cx.notify();
+                            }))
+                        })
                         .child(
                             div()
                                 .text_xs()
@@ -99,21 +100,23 @@ impl GrapheneApp {
                             this.jump_to_find_match(1);
                             cx.notify();
                         })))
-                        .child(
-                            field_box(pal, self.focus_area == FocusArea::FindReplace)
-                                .id("find-replace-box")
-                                .w(px(150.))
-                                .cursor_text()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.focus_area = FocusArea::FindReplace;
-                                    cx.notify();
-                                }))
-                                .child(SharedString::from(if self.find_replace.is_empty() {
-                                    "Replace with…".to_string()
-                                } else {
-                                    self.find_replace.clone()
-                                })),
-                        )
+                        .child({
+                            let r_state =
+                                self.input_state_for(FocusArea::FindReplace, &self.find_replace);
+                            crate::text_input::render_text_input(
+                                &r_state,
+                                "Replace with…",
+                                pal,
+                                self.focus_area == FocusArea::FindReplace,
+                            )
+                            .id("find-replace-box")
+                            .w(px(150.))
+                            .cursor_text()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.focus_area = FocusArea::FindReplace;
+                                cx.notify();
+                            }))
+                        })
                         .child(action_btn("find-rep-one", "Replace").on_click(cx.listener(
                             |this, _, _, cx| {
                                 let ms = this.buffer.find_matches(&this.find_query);
