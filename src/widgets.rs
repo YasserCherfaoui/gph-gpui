@@ -1,4 +1,4 @@
-use gpui::{div, prelude::*, px, rgb, Div, ScrollHandle};
+use gpui::{div, prelude::*, px, rgb, App, Div, MouseButton, MouseDownEvent, ScrollHandle, Stateful, Window};
 
 use crate::theme::{Palette, ACCENT, BG_ACTIVE, BG_ELEV, BG_HOVER, BORDER, MUTED, TEXT};
 
@@ -76,9 +76,14 @@ pub fn field_box(pal: Palette, focused: bool) -> Div {
         .text_color(rgb(pal.text))
 }
 
-/// Thin right-edge scrollbar indicator driven by a `ScrollHandle`.
+/// Thin right-edge draggable scrollbar indicator driven by a `ScrollHandle`.
 /// Returns `None` when the content fits inside the viewport.
-pub fn scrollbar_overlay(handle: &ScrollHandle, pal: Palette) -> Option<Div> {
+pub fn scrollbar_overlay(
+    id: &'static str,
+    handle: &ScrollHandle,
+    pal: Palette,
+    on_mouse_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> Option<Stateful<Div>> {
     let max_y = f32::from(handle.max_offset().y);
     if max_y <= 1.0 {
         return None;
@@ -95,14 +100,18 @@ pub fn scrollbar_overlay(handle: &ScrollHandle, pal: Palette) -> Option<Div> {
 
     Some(
         div()
+            .id(id)
             .absolute()
             .top_0()
             .right(px(2.))
             .bottom_0()
-            .w(px(6.))
+            .w(px(8.))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, on_mouse_down)
             .child(
                 div()
                     .mt(px(top))
+                    .ml(px(2.))
                     .w(px(4.))
                     .h(px(thumb_h))
                     .rounded_full()
@@ -110,4 +119,17 @@ pub fn scrollbar_overlay(handle: &ScrollHandle, pal: Palette) -> Option<Div> {
                     .hover(|s| s.bg(rgb(pal.muted))),
             ),
     )
+}
+
+/// Map a window-space pointer Y coordinate to a `ScrollHandle` vertical offset.
+pub fn scroll_handle_to_y(handle: &ScrollHandle, mouse_y: f32) {
+    let max_y = f32::from(handle.max_offset().y);
+    if max_y <= 1.0 {
+        return;
+    }
+    let b = handle.bounds();
+    let origin_y = f32::from(b.origin.y);
+    let view_h = f32::from(b.size.height).max(1.0);
+    let ratio = ((mouse_y - origin_y) / view_h).clamp(0.0, 1.0);
+    handle.set_offset(gpui::point(handle.offset().x, px(-ratio * max_y)));
 }

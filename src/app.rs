@@ -60,6 +60,15 @@ pub(crate) enum ViewMode {
 pub(crate) enum ResizeDrag {
     Left,
     Right,
+    Center,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScrollDragTarget {
+    Editor,
+    Preview,
+    Sidebar,
+    Links,
 }
 
 #[derive(Debug, Clone)]
@@ -135,7 +144,9 @@ pub struct GrapheneApp {
     pub(crate) show_right: bool,
     pub(crate) left_width: f32,
     pub(crate) right_width: f32,
+    pub(crate) split_ratio: f32,
     pub(crate) resize_drag: Option<ResizeDrag>,
+    pub(crate) scroll_drag: Option<ScrollDragTarget>,
     pub(crate) context_menu: Option<ContextMenuState>,
     pub(crate) font_size: f32,
     pub(crate) confirm_delete: bool,
@@ -143,6 +154,9 @@ pub struct GrapheneApp {
     pub(crate) ime_marked_range: Option<std::ops::Range<usize>>,
     pub(crate) editor_layout_cache: editor_element::EditorLayoutCache,
     pub(crate) editor_scroll: gpui::ScrollHandle,
+    pub(crate) preview_scroll: gpui::ScrollHandle,
+    pub(crate) sidebar_scroll: gpui::ScrollHandle,
+    pub(crate) links_scroll: gpui::ScrollHandle,
     pub(crate) cursor_visible: bool,
     pub(crate) cursor_blink_ticks: u8,
     pub(crate) last_cursor_move: Instant,
@@ -216,7 +230,9 @@ impl GrapheneApp {
             show_right: true,
             left_width: 250.0,
             right_width: 230.0,
+            split_ratio: 0.5,
             resize_drag: None,
+            scroll_drag: None,
             context_menu: None,
             font_size,
             confirm_delete: false,
@@ -224,6 +240,9 @@ impl GrapheneApp {
             ime_marked_range: None,
             editor_layout_cache: editor_element::EditorLayoutCache::new(),
             editor_scroll: gpui::ScrollHandle::new(),
+            preview_scroll: gpui::ScrollHandle::new(),
+            sidebar_scroll: gpui::ScrollHandle::new(),
+            links_scroll: gpui::ScrollHandle::new(),
             cursor_visible: true,
             cursor_blink_ticks: 0,
             last_cursor_move: Instant::now(),
@@ -560,12 +579,13 @@ impl GrapheneApp {
             None => "null".to_string(),
         };
         let json = format!(
-            "{{\n  \"open_tabs\": [{}],\n  \"active_path\": {active},\n  \"show_left\": {},\n  \"show_right\": {},\n  \"left_width\": {:.0},\n  \"right_width\": {:.0}\n}}\n",
+            "{{\n  \"open_tabs\": [{}],\n  \"active_path\": {active},\n  \"show_left\": {},\n  \"show_right\": {},\n  \"left_width\": {:.0},\n  \"right_width\": {:.0},\n  \"split_ratio\": {:.3}\n}}\n",
             tabs.join(", "),
             self.show_left,
             self.show_right,
             self.left_width,
-            self.right_width
+            self.right_width,
+            self.split_ratio
         );
         let _ = fs::write(path, json);
     }
@@ -586,6 +606,9 @@ impl GrapheneApp {
         }
         if let Some(rw) = parse_json_number(&raw, "\"right_width\": ") {
             self.right_width = rw.clamp(170.0, 420.0);
+        }
+        if let Some(sr) = parse_json_number(&raw, "\"split_ratio\": ") {
+            self.split_ratio = sr.clamp(0.25, 0.75);
         }
         if let Some(start) = raw.find("\"open_tabs\": [") {
             let rest = &raw[start + 14..];
@@ -1877,15 +1900,38 @@ impl Render for GrapheneApp {
                         ResizeDrag::Right => {
                             this.right_width = (vp_w - mx).clamp(170.0, 420.0);
                         }
+                        ResizeDrag::Center => {
+                            let left_edge = 40.0 + if this.show_left { this.left_width + 4.0 } else { 0.0 };
+                            let right_w = if this.show_right { this.right_width + 4.0 } else { 0.0 };
+                            let center_w = (vp_w - left_edge - right_w).max(240.0);
+                            this.split_ratio = ((mx - left_edge) / center_w).clamp(0.25, 0.75);
+                        }
                     }
+                    cx.notify();
+                } else if let Some(sd) = this.scroll_drag {
+                    let my = f32::from(ev.position.y);
+                    let handle = match sd {
+                        ScrollDragTarget::Editor => &this.editor_scroll,
+                        ScrollDragTarget::Preview => &this.preview_scroll,
+                        ScrollDragTarget::Sidebar => &this.sidebar_scroll,
+                        ScrollDragTarget::Links => &this.links_scroll,
+                    };
+                    crate::widgets::scroll_handle_to_y(handle, my);
                     cx.notify();
                 }
             }))
             .on_mouse_up(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    let mut changed = false;
                     if this.resize_drag.take().is_some() {
                         this.save_workspace_state();
+                        changed = true;
+                    }
+                    if this.scroll_drag.take().is_some() {
+                        changed = true;
+                    }
+                    if changed {
                         cx.notify();
                     }
                 }),
@@ -2074,6 +2120,7 @@ impl Render for GrapheneApp {
             .when(self.show_left, |el| el.child(
                 div()
                     .w(px(self.left_width))
+                    .relative()
                     .h_full()
                     .bg(rgb(pal.bg_elev))
                     .border_r_1()
@@ -2243,6 +2290,7 @@ impl Render for GrapheneApp {
                     .child(
                         div()
                             .id("sidebar-scroll")
+                            .track_scroll(&self.sidebar_scroll)
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
@@ -2602,6 +2650,23 @@ impl Render for GrapheneApp {
                                     ),
                                 ))
                             }),
+                    )
+                    .when_some(
+                        crate::widgets::scrollbar_overlay(
+                            "sb-sidebar",
+                            &self.sidebar_scroll,
+                            pal,
+                            cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                this.scroll_drag = Some(ScrollDragTarget::Sidebar);
+                                crate::widgets::scroll_handle_to_y(
+                                    &this.sidebar_scroll,
+                                    f32::from(ev.position.y),
+                                );
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        ),
+                        |el, bar| el.child(bar),
                     ),
             ))
             // Draggable left sidebar resize handle
@@ -2938,10 +3003,35 @@ impl Render for GrapheneApp {
                             .flex()
                             .flex_row()
                             .when(self.view_mode != ViewMode::Preview, |el| {
-                                el.child(self.render_editor_pane(cx))
+                                let viewport_w = f32::from(window.viewport_size().width);
+                                let left_w = 40.0 + if self.show_left { self.left_width + 4.0 } else { 0.0 };
+                                let right_w = if self.show_right { self.right_width + 4.0 } else { 0.0 };
+                                let center_w = (viewport_w - left_w - right_w).max(240.0);
+                                let editor_pane = self.render_editor_pane(cx);
+                                if self.view_mode == ViewMode::Split {
+                                    let ed_w = ((center_w - 4.0) * self.split_ratio).max(160.0);
+                                    el.child(div().w(px(ed_w)).h_full().min_h_0().flex().child(editor_pane))
+                                } else {
+                                    el.child(editor_pane)
+                                }
                             })
                             .when(self.view_mode == ViewMode::Split, |el| {
-                                el.child(div().w(px(1.)).h_full().bg(rgb(BORDER)))
+                                el.child(
+                                    div()
+                                        .id("resize-center")
+                                        .w(px(4.))
+                                        .h_full()
+                                        .bg(rgb(BORDER))
+                                        .cursor_col_resize()
+                                        .hover(|s| s.bg(rgb(pal.accent)))
+                                        .on_mouse_down(
+                                            gpui::MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.resize_drag = Some(ResizeDrag::Center);
+                                                cx.notify();
+                                            }),
+                                        ),
+                                )
                             })
                             .when(
                                 self.view_mode == ViewMode::Preview
@@ -3061,11 +3151,11 @@ impl Render for GrapheneApp {
                                         }
                                     }
                                     let viewport_w = f32::from(window.viewport_size().width);
-                                    let left_w = 40.0 + if self.show_left { self.left_width } else { 0.0 };
-                                    let right_w = if self.show_right { self.right_width } else { 0.0 };
+                                    let left_w = 40.0 + if self.show_left { self.left_width + 4.0 } else { 0.0 };
+                                    let right_w = if self.show_right { self.right_width + 4.0 } else { 0.0 };
                                     let center_w = (viewport_w - left_w - right_w).max(240.0);
                                     let pane_w = if self.view_mode == ViewMode::Split {
-                                        (center_w - 1.0) * 0.5
+                                        (center_w - 4.0) * (1.0 - self.split_ratio)
                                     } else {
                                         center_w
                                     };
@@ -3114,6 +3204,7 @@ impl Render for GrapheneApp {
             .when(self.show_right, |el| el.child(
                 div()
                     .w(px(self.right_width))
+                    .relative()
                     .h_full()
                     .bg(rgb(BG_ELEV))
                     .border_l_1()
@@ -3124,6 +3215,7 @@ impl Render for GrapheneApp {
                     .child(
                         div()
                             .id("links-scroll")
+                            .track_scroll(&self.links_scroll)
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
@@ -3330,6 +3422,23 @@ impl Render for GrapheneApp {
                                             .child(SharedString::from(h.text))
                                     }))
                             }),
+                    )
+                    .when_some(
+                        crate::widgets::scrollbar_overlay(
+                            "sb-links",
+                            &self.links_scroll,
+                            pal,
+                            cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                this.scroll_drag = Some(ScrollDragTarget::Links);
+                                crate::widgets::scroll_handle_to_y(
+                                    &this.links_scroll,
+                                    f32::from(ev.position.y),
+                                );
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        ),
+                        |el, bar| el.child(bar),
                     ),
             ))
             )

@@ -7,7 +7,7 @@ use gpui::{
 };
 use gph_core::{classify_embed, resolve_embed_path, resolve_transclusion, EmbedKind};
 
-use crate::app::{GrapheneApp, MermaidModalState};
+use crate::app::{GrapheneApp, MermaidModalState, ScrollDragTarget};
 use crate::editor::is_rtl_line;
 use crate::media::{fit_image_size, parse_svg_dims, probe_image_dimensions};
 use crate::preview::{self, parse_preview_blocks, InlineSpan, PreviewBlock};
@@ -22,17 +22,24 @@ impl GrapheneApp {
         let blocks = parse_preview_blocks(&markdown);
 
         div()
-            .id("preview-scroll")
+            .relative()
             .flex_1()
             .h_full()
             .min_h_0()
             .min_w_0()
-            .overflow_y_scroll()
-            .bg(rgb(pal.bg))
-            .p_6()
-            .flex()
-            .flex_col()
-            .gap_3()
+            .child(
+                div()
+                    .id("preview-scroll")
+                    .track_scroll(&self.preview_scroll)
+                    .size_full()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .bg(rgb(pal.bg))
+                    .p_6()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
             .children(blocks.into_iter().enumerate().map(|(idx, block)| match block {
                 PreviewBlock::Heading { level, text } => {
                     let rtl = is_rtl_line(&text);
@@ -635,6 +642,24 @@ impl GrapheneApp {
                     .my_2()
                     .into_any_element(),
             }))
+            )
+            .when_some(
+                crate::widgets::scrollbar_overlay(
+                    "sb-preview",
+                    &self.preview_scroll,
+                    pal,
+                    cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                        this.scroll_drag = Some(ScrollDragTarget::Preview);
+                        crate::widgets::scroll_handle_to_y(
+                            &this.preview_scroll,
+                            f32::from(ev.position.y),
+                        );
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                ),
+                |el, bar| el.child(bar),
+            )
     }
 }
 

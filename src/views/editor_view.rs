@@ -563,9 +563,23 @@ impl GrapheneApp {
                             .child(div().flex_1().min_w_0().child(content_el))
                     })),
                     )
-                    .when_some(scrollbar_overlay(&self.editor_scroll, pal), |el, bar| {
-                        el.child(bar)
-                    }),
+                    .when_some(
+                        scrollbar_overlay(
+                            "sb-editor",
+                            &self.editor_scroll,
+                            pal,
+                            cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                this.scroll_drag = Some(crate::app::ScrollDragTarget::Editor);
+                                crate::widgets::scroll_handle_to_y(
+                                    &this.editor_scroll,
+                                    f32::from(ev.position.y),
+                                );
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        ),
+                        |el, bar| el.child(bar),
+                    ),
             )
     }
 }
