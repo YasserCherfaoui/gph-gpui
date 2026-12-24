@@ -74,8 +74,16 @@ pub(crate) enum ScrollDragTarget {
 #[derive(Debug, Clone)]
 pub(crate) enum ContextMenuTarget {
     Note(String),
+    Tab(String),
+    Folder(String),
     Editor,
 }
+
+#[derive(Debug, Clone)]
+pub(crate) struct DraggedNote(pub(crate) String);
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DraggedTab(pub(crate) usize);
 
 #[derive(Debug, Clone)]
 pub(crate) struct ContextMenuState {
@@ -2333,6 +2341,8 @@ impl Render for GrapheneApp {
                                 for (folder, notes) in grouped {
                                     let collapsed = self.collapsed_folders.contains(&folder);
                                     let folder_key = folder.clone();
+                                    let folder_drop = folder.clone();
+                                    let folder_cm = folder.clone();
                                     let label = if folder == "/" {
                                         format!("{} NOTES ({})", if collapsed { "▸" } else { "▾" }, notes.len())
                                     } else {
@@ -2345,8 +2355,76 @@ impl Render for GrapheneApp {
                                             .text_color(rgb(MUTED))
                                             .mt_2()
                                             .px_1()
+                                            .rounded_sm()
                                             .cursor_pointer()
                                             .hover(|s| s.text_color(rgb(TEXT)))
+                                            .drag_over::<DraggedNote>(move |s, _, _, _| {
+                                                s.bg(rgb(pal.bg_active))
+                                            })
+                                            .on_drop(cx.listener(
+                                                move |this, dragged: &DraggedNote, _, cx| {
+                                                    let file_name = dragged
+                                                        .0
+                                                        .rsplit('/')
+                                                        .next()
+                                                        .unwrap_or(&dragged.0);
+                                                    let dest = if folder_drop == "/" {
+                                                        file_name.to_string()
+                                                    } else {
+                                                        format!("{folder_drop}/{file_name}")
+                                                    };
+                                                    if dest != dragged.0 {
+                                                        match this.vault.rename_note_with_links(
+                                                            &dragged.0,
+                                                            &dest,
+                                                            false,
+                                                        ) {
+                                                            Ok((moved, report)) => {
+                                                                for t in &mut this.open_tabs {
+                                                                    if t == &dragged.0 {
+                                                                        *t = moved.clone();
+                                                                    }
+                                                                }
+                                                                if this.active_path.as_deref()
+                                                                    == Some(dragged.0.as_str())
+                                                                {
+                                                                    this.active_path =
+                                                                        Some(moved.clone());
+                                                                }
+                                                                this.reload_metadata();
+                                                                this.save_workspace_state();
+                                                                this.status = format!(
+                                                                    "Moved → {moved} ({} link updates)",
+                                                                    report.total_replacements
+                                                                );
+                                                            }
+                                                            Err(err) => {
+                                                                this.status = format!(
+                                                                    "Move error: {err}"
+                                                                );
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                            .on_mouse_down(
+                                                gpui::MouseButton::Right,
+                                                cx.listener(
+                                                    move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                                        this.context_menu = Some(
+                                                            ContextMenuState {
+                                                                x: f32::from(ev.position.x),
+                                                                y: f32::from(ev.position.y),
+                                                                target: ContextMenuTarget::Folder(
+                                                                    folder_cm.clone(),
+                                                                ),
+                                                            },
+                                                        );
+                                                        cx.notify();
+                                                    },
+                                                ),
+                                            )
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if !this.collapsed_folders.insert(folder_key.clone()) {
                                                     this.collapsed_folders.remove(&folder_key);
@@ -2386,6 +2464,16 @@ impl Render for GrapheneApp {
                                                     }))
                                                     .cursor_pointer()
                                                     .hover(|s| s.bg(rgb(BG_HOVER)))
+                                                    .on_drag(
+                                                        DraggedNote(open_path.clone()),
+                                                        |drag, _, _, cx| {
+                                                            cx.new(|_| {
+                                                                crate::app::DragBadge(
+                                                                    drag.0.clone(),
+                                                                )
+                                                            })
+                                                        },
+                                                    )
                                                     .on_click(cx.listener({
                                                         let p = open_path.clone();
                                                         move |this, _, _, cx| {
@@ -2759,6 +2847,7 @@ impl Render for GrapheneApp {
                                             .unwrap_or(&tab_path)
                                             .to_string();
                                         let open_p = tab_path.clone();
+                                        let cm_tab_p = tab_path.clone();
                                         let close_p = tab_path;
                                         div()
                                             .id(("tab-item", ti))
@@ -2784,6 +2873,49 @@ impl Render for GrapheneApp {
                                             }))
                                             .cursor_pointer()
                                             .hover(|s| s.bg(rgb(pal.bg_hover)))
+                                            .on_drag(DraggedTab(ti), {
+                                                let drag_label = label.clone();
+                                                move |_, _, _, cx| {
+                                                    cx.new(|_| {
+                                                        crate::app::DragBadge(drag_label.clone())
+                                                    })
+                                                }
+                                            })
+                                            .drag_over::<DraggedTab>(move |s, _, _, _| {
+                                                s.border_color(rgb(pal.accent))
+                                            })
+                                            .on_drop(cx.listener(
+                                                move |this, dragged: &DraggedTab, _, cx| {
+                                                    let from = dragged.0;
+                                                    let to = ti;
+                                                    if from != to
+                                                        && from < this.open_tabs.len()
+                                                        && to < this.open_tabs.len()
+                                                    {
+                                                        let moved = this.open_tabs.remove(from);
+                                                        this.open_tabs.insert(to, moved);
+                                                        this.save_workspace_state();
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                            .on_mouse_down(
+                                                gpui::MouseButton::Right,
+                                                cx.listener(
+                                                    move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                                        this.context_menu = Some(
+                                                            ContextMenuState {
+                                                                x: f32::from(ev.position.x),
+                                                                y: f32::from(ev.position.y),
+                                                                target: ContextMenuTarget::Tab(
+                                                                    cm_tab_p.clone(),
+                                                                ),
+                                                            },
+                                                        );
+                                                        cx.notify();
+                                                    },
+                                                ),
+                                            )
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.open_note(&open_p);
                                                 cx.notify();
@@ -3467,5 +3599,24 @@ fn parse_json_number(raw: &str, key: &str) -> Option<f32> {
         .take_while(|c| c.is_ascii_digit() || *c == '.')
         .collect();
     num.parse::<f32>().ok()
+}
+
+pub(crate) struct DragBadge(pub(crate) String);
+
+impl Render for DragBadge {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let name = self.0.rsplit('/').next().unwrap_or(&self.0).to_string();
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(BG_ACTIVE))
+            .border_1()
+            .border_color(rgb(ACCENT))
+            .text_xs()
+            .text_color(rgb(TEXT))
+            .shadow_md()
+            .child(SharedString::from(name))
+    }
 }
 
