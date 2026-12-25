@@ -10,7 +10,7 @@ anyhow = "1"
 dirs = "6"
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["runtime_shaders", "font-kit"] }
-gph-core = { path = "../gph/crates/gph-core" }
+gph-core = { path = "../gph/crates/gph-core", features = ["ai"] }
 gph-mermaid = { path = "../gph-mermaid" }
 notify = "7"
 pulldown-cmark = "0.12"

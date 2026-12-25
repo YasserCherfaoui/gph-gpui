@@ -548,6 +548,110 @@ impl GrapheneApp {
                                                 }),
                                         ),
                                     ),
+                            )
+                            // AI Provider section (global ~/.config/gph/config.toml)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .pt_3()
+                                    .border_t_1()
+                                    .border_color(rgb(pal.border))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(pal.muted))
+                                            .child("AI PROVIDER (OPT-IN)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .gap_1p5()
+                                            .children(
+                                                [
+                                                    gph_core::ai::AiProviderKind::None,
+                                                    gph_core::ai::AiProviderKind::Gemini,
+                                                    gph_core::ai::AiProviderKind::Ollama,
+                                                ]
+                                                .into_iter()
+                                                .enumerate()
+                                                .map(|(idx, kind)| {
+                                                    let active =
+                                                        self.ai_config.default_provider == kind;
+                                                    div()
+                                                        .id(("st-ai-prov", idx))
+                                                        .px_2()
+                                                        .py_1()
+                                                        .rounded_md()
+                                                        .bg(rgb(if active {
+                                                            pal.accent
+                                                        } else {
+                                                            pal.bg_hover
+                                                        }))
+                                                        .text_xs()
+                                                        .text_color(rgb(if active {
+                                                            0xffffff
+                                                        } else {
+                                                            pal.text
+                                                        }))
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.ai_config.default_provider =
+                                                                    kind;
+                                                                let _ =
+                                                                    this.ai_config.save_global();
+                                                                this.status = format!(
+                                                                    "AI provider set to {}",
+                                                                    kind.label()
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(kind.label())
+                                                }),
+                                            ),
+                                    )
+                                    .child({
+                                        let st = self.ai_config.status();
+                                        let key_label = if st.gemini_key_present {
+                                            "Gemini key: configured"
+                                        } else {
+                                            "Gemini key: missing (GEMINI_API_KEY / keychain)"
+                                        };
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .text_xs()
+                                            .text_color(rgb(pal.muted))
+                                            .child(SharedString::from(format!(
+                                                "{key_label}  ·  Ollama: {}",
+                                                st.ollama_base_url
+                                            )))
+                                            .child(action_btn("st-ai-clear-cache", "Clear Cache").on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    let p = this
+                                                        .vault
+                                                        .meta_dir()
+                                                        .join("ai_cache.db");
+                                                    if p.exists() {
+                                                        if let Ok(cache) =
+                                                            gph_core::ai::AiCache::open(&p)
+                                                        {
+                                                            let _ = cache.clear();
+                                                        }
+                                                    }
+                                                    this.status = "Cleared AI cache".to_string();
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                    }),
                             ),
                     )
                     // Footer
