@@ -785,6 +785,65 @@ impl GrapheneApp {
         }
     }
 
+    pub(crate) fn run_ai_note_to_mermaid(&mut self, cx: &mut Context<Self>) {
+        let Some(rel) = self.active_path.clone() else {
+            self.status = "No active note for diagram".to_string();
+            return;
+        };
+        let markdown = self.buffer.to_markdown();
+        let ai_cfg = self.ai_config.clone();
+        let ignored = self.vault.config().ignored_dirs.clone();
+        let guard = gph_core::ai::ContextGuard::new(ignored, ai_cfg.ai_ignore.clone());
+        if !guard.is_allowed(&rel, &markdown) {
+            self.status = "AI blocked by privacy rules (ai: false or ai_ignore)".to_string();
+            return;
+        }
+        self.status = "AI generating Mermaid diagram…".to_string();
+        let task = cx.background_executor().spawn(async move {
+            let (provider, model) =
+                gph_core::ai::build_provider(&ai_cfg, gph_core::ai::AiTask::Mermaid)?;
+            let mut code = gph_core::ai::mermaid::note_to_diagram(
+                provider.as_ref(),
+                &model,
+                &markdown,
+                gph_core::ai::mermaid::MermaidDialect::FlowchartOnly,
+            )?;
+            // Self-healing validation loop: one repair retry if native parser rejects it.
+            if gph_mermaid::parse(&code).is_none() {
+                code = gph_core::ai::mermaid::repair_mermaid(
+                    provider.as_ref(),
+                    &model,
+                    &code,
+                    "Failed to parse with gph-mermaid FlowchartOnly parser.",
+                    gph_core::ai::mermaid::MermaidDialect::FlowchartOnly,
+                )?;
+            }
+            Ok::<String, anyhow::Error>(code)
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(code) => {
+                        let block = format!(
+                            "\n\n{}\n",
+                            gph_core::ai::mermaid::wrap_mermaid_fence(&code)
+                        );
+                        app.buffer.move_doc_end(false);
+                        app.buffer.insert_str(&block);
+                        app.mark_edited();
+                        app.status = "Inserted AI-generated Mermaid diagram".to_string();
+                    }
+                    Err(err) => {
+                        app.status = format!("AI Mermaid error: {err}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn run_ai_verify(&mut self, cx: &mut Context<Self>) {
         let Some(rel) = self.active_path.clone() else {
             self.status = "No active note to verify".to_string();
@@ -3549,6 +3608,12 @@ impl Render for GrapheneApp {
                                             .child(action_btn("ai-verify-btn", "Verify").on_click(
                                                 cx.listener(|this, _, _, cx| {
                                                     this.run_ai_verify(cx);
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                            .child(action_btn("ai-mermaid-btn", "Diagram").on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.run_ai_note_to_mermaid(cx);
                                                     cx.notify();
                                                 }),
                                             )),
