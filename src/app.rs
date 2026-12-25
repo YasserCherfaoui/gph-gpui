@@ -166,6 +166,7 @@ pub struct GrapheneApp {
     pub(crate) ai_config: gph_core::ai::AiConfig,
     pub(crate) ai_proofread_edits: Vec<gph_core::ai::writing::ProofreadEdit>,
     pub(crate) ai_verify_result: Option<gph_core::ai::verify::VerifyResult>,
+    pub(crate) ai_digest_output: Option<String>,
     pub(crate) ai_verify_on_save: bool,
     pub(crate) show_settings: bool,
     pub(crate) show_graph: bool,
@@ -262,6 +263,7 @@ impl GrapheneApp {
             ai_config: gph_core::ai::AiConfig::load_global(),
             ai_proofread_edits: Vec::new(),
             ai_verify_result: None,
+            ai_digest_output: None,
             ai_verify_on_save: false,
             show_settings: false,
             show_graph: false,
@@ -783,6 +785,35 @@ impl GrapheneApp {
             }
             _ => {}
         }
+    }
+
+    pub(crate) fn run_ai_digest(&mut self, cx: &mut Context<Self>) {
+        let ai_cfg = self.ai_config.clone();
+        let vault = self.vault.clone();
+        let ignored = vault.config().ignored_dirs.clone();
+        self.status = "AI generating 7-day digest…".to_string();
+        let task = cx.background_executor().spawn(async move {
+            let (provider, model) =
+                gph_core::ai::build_provider(&ai_cfg, gph_core::ai::AiTask::Summarize)?;
+            let guard = gph_core::ai::ContextGuard::new(ignored, ai_cfg.ai_ignore.clone());
+            gph_core::ai::synthesis::build_digest(provider.as_ref(), &model, &vault, &guard, 7)
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(digest) => {
+                        app.ai_digest_output = Some(digest);
+                        app.status = "AI digest ready".to_string();
+                    }
+                    Err(err) => {
+                        app.status = format!("AI digest error: {err}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn run_ai_note_to_mermaid(&mut self, cx: &mut Context<Self>) {
@@ -3598,6 +3629,7 @@ impl Render for GrapheneApp {
                                         div()
                                             .flex()
                                             .flex_row()
+                                            .flex_wrap()
                                             .gap_1()
                                             .child(action_btn("ai-proofread-btn", "Proofread").on_click(
                                                 cx.listener(|this, _, _, cx| {
@@ -3616,9 +3648,63 @@ impl Render for GrapheneApp {
                                                     this.run_ai_note_to_mermaid(cx);
                                                     cx.notify();
                                                 }),
+                                            ))
+                                            .child(action_btn("ai-digest-btn", "Digest").on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.run_ai_digest(cx);
+                                                    cx.notify();
+                                                }),
                                             )),
                                     ),
                             )
+                            .when_some(self.ai_digest_output.clone(), |el, digest| {
+                                let insert_body = format!("\n\n## Weekly Digest\n\n{digest}\n");
+                                el.child(
+                                    div()
+                                        .p_2()
+                                        .mb_2()
+                                        .rounded_md()
+                                        .bg(rgb(pal.bg))
+                                        .border_1()
+                                        .border_color(rgb(pal.border))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(pal.accent))
+                                                        .child("Weekly Digest"),
+                                                )
+                                                .child(
+                                                    action_btn("ai-digest-insert", "Insert")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.buffer.move_doc_end(false);
+                                                                this.buffer
+                                                                    .insert_str(&insert_body);
+                                                                this.mark_edited();
+                                                                this.ai_digest_output = None;
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(rgb(pal.text))
+                                                .whitespace_normal()
+                                                .child(SharedString::from(digest)),
+                                        ),
+                                )
+                            })
                             .when_some(self.ai_verify_result.clone(), |el, vr| {
                                 let mut all_sources = Vec::new();
                                 for r in &vr.reports {
