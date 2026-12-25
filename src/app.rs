@@ -190,6 +190,9 @@ pub struct GrapheneApp {
     pub(crate) ime_marked_range: Option<std::ops::Range<usize>>,
     pub(crate) editor_layout_cache: editor_element::EditorLayoutCache,
     pub(crate) preview_layout_cache: editor_element::EditorLayoutCache,
+    pub(crate) syntax_cache: std::cell::RefCell<
+        Option<(u64, bool, std::collections::HashMap<usize, Vec<(std::ops::Range<usize>, u32)>>)>,
+    >,
     pub(crate) preview_selection: Option<PreviewSelection>,
     pub(crate) preview_selecting: bool,
     pub(crate) editor_scroll: gpui::ScrollHandle,
@@ -279,6 +282,7 @@ impl GrapheneApp {
             ime_marked_range: None,
             editor_layout_cache: editor_element::EditorLayoutCache::new(),
             preview_layout_cache: editor_element::EditorLayoutCache::new(),
+            syntax_cache: std::cell::RefCell::new(None),
             preview_selection: None,
             preview_selecting: false,
             editor_scroll: gpui::ScrollHandle::new(),
@@ -715,7 +719,9 @@ impl GrapheneApp {
             }
             "daily" => self.open_daily_note(),
             "save" => self.save_active_note(),
-            "export-html" => self.export_active_note_html(),
+            "export-html" => {
+                self.status = "Use File → Export Note as HTML… to choose destination".to_string();
+            }
             "close-tab" => {
                 if let Some(p) = self.active_path.clone() {
                     self.close_tab(&p);
@@ -786,7 +792,7 @@ impl GrapheneApp {
         self.status = format!("Saved {path}");
     }
 
-    pub(crate) fn export_active_note_html(&mut self) {
+    pub(crate) fn export_active_note_html(&mut self, cx: &mut Context<Self>) {
         let Some(rel) = self.active_path.clone() else {
             self.status = "No active note to export".to_string();
             return;
@@ -795,7 +801,8 @@ impl GrapheneApp {
             .rsplit('/')
             .next()
             .unwrap_or(&rel)
-            .trim_end_matches(".md");
+            .trim_end_matches(".md")
+            .to_string();
         let safe_name: String = title
             .chars()
             .map(|c| {
@@ -806,21 +813,28 @@ impl GrapheneApp {
                 }
             })
             .collect();
-        let html = gph_core::export_note_html(title, &self.buffer.to_markdown(), self.dark_mode);
-        let exports_dir = self.vault.root().join("exports");
-        if let Err(err) = fs::create_dir_all(&exports_dir) {
-            self.status = format!("Export dir error: {err}");
-            return;
-        }
-        let out_path = exports_dir.join(format!("{safe_name}.html"));
-        match fs::write(&out_path, html) {
-            Ok(()) => {
-                self.status = format!("Exported HTML → exports/{safe_name}.html");
-            }
-            Err(err) => {
-                self.status = format!("Export error: {err}");
-            }
-        }
+        let html = gph_core::export_note_html(&title, &self.buffer.to_markdown(), self.dark_mode);
+        let default_dir = self.vault.root().join("exports");
+        let _ = fs::create_dir_all(&default_dir);
+        let file_name = format!("{safe_name}.html");
+        let rx = cx.prompt_for_new_path(&default_dir, Some(&file_name));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(out_path))) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                match fs::write(&out_path, html) {
+                    Ok(()) => {
+                        app.status = format!("Exported HTML → {}", out_path.display());
+                    }
+                    Err(err) => {
+                        app.status = format!("Export error: {err}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn open_daily_note(&mut self) {
@@ -1912,7 +1926,7 @@ impl Render for GrapheneApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &crate::menu::ExportHtml, _, cx| {
-                this.export_active_note_html();
+                this.export_active_note_html(cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &crate::menu::FindInNote, _, cx| {

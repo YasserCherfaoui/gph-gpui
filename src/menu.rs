@@ -1,4 +1,4 @@
-use gpui::{actions, App, Menu, MenuItem};
+use gpui::{actions, App, KeyBinding, Menu, MenuItem};
 
 actions!(
     gph,
@@ -20,6 +20,14 @@ actions!(
 
 /// Install the native OS application menu bar (`Graphene`, `File`, `Edit`, `View`).
 pub fn install_app_menus(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-n", NewNote, None),
+        KeyBinding::new("cmd-d", DailyNote, None),
+        KeyBinding::new("cmd-s", SaveNote, None),
+        KeyBinding::new("cmd-f", FindInNote, None),
+        KeyBinding::new("cmd-p", OpenCommandPalette, None),
+        KeyBinding::new("cmd-q", Quit, None),
+    ]);
     cx.set_menus(vec![
         Menu::new("Graphene").items(vec![
             MenuItem::action("Command Palette…", OpenCommandPalette),

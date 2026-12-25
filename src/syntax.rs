@@ -1,9 +1,18 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
 use gph_core::highlight_code;
 
 use crate::theme::Palette;
+
+/// Fast hash key for caching fenced code-block `syntect` highlights.
+pub fn lines_hash(lines: &[String]) -> u64 {
+    let mut h = DefaultHasher::new();
+    lines.hash(&mut h);
+    h.finish()
+}
 
 /// Compute non-overlapping byte-range `(range, rgb)` syntax runs for a single Markdown line.
 /// Guarantees every byte in `0..line.len()` is covered cleanly on UTF-8 char boundaries.
@@ -286,5 +295,13 @@ mod tests {
         let line = "مرحبا [[ملاحظة]] #عربي 🚀 `ok`";
         let runs = build_markdown_runs(line, &pal, true);
         assert_eq!(runs.last().unwrap().0.end, line.len());
+    }
+
+    #[test]
+    fn lines_hash_changes_on_edit() {
+        let a = vec!["```rs".to_string(), "let x = 1;".to_string()];
+        let b = vec!["```rs".to_string(), "let x = 2;".to_string()];
+        assert_eq!(lines_hash(&a), lines_hash(&a));
+        assert_ne!(lines_hash(&a), lines_hash(&b));
     }
 }

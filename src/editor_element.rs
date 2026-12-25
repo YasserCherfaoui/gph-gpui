@@ -135,7 +135,7 @@ pub struct EditorLinePrepaint {
 }
 
 impl Element for EditorLineElement {
-    type RequestLayoutState = Option<WrappedLine>;
+    type RequestLayoutState = Rc<RefCell<Option<(Pixels, WrappedLine)>>>;
     type PrepaintState = Option<EditorLinePrepaint>;
 
     fn id(&self) -> Option<ElementId> {
@@ -168,6 +168,8 @@ impl Element for EditorLineElement {
             self.font_family.clone(),
             self.text_color,
         );
+        let memo: Rc<RefCell<Option<(Pixels, WrappedLine)>>> = Rc::new(RefCell::new(None));
+        let memo_layout = memo.clone();
 
         let layout_id = window.request_measured_layout(style, {
             let text_system = window.text_system().clone();
@@ -189,6 +191,9 @@ impl Element for EditorLineElement {
                     .and_then(|mut lines| lines.drain(..).next());
                 if let Some(wl) = shaped {
                     let sz = wl.size(line_height);
+                    if let Some(mw) = max_w {
+                        *memo_layout.borrow_mut() = Some((mw, wl));
+                    }
                     size(max_w.unwrap_or(sz.width), sz.height.max(line_height))
                 } else {
                     size(max_w.unwrap_or(px(100.)), line_height)
@@ -196,9 +201,8 @@ impl Element for EditorLineElement {
             }
         });
 
-        // Shape lazily again in prepaint with final bounds width for exact wrapping.
         let _ = cx;
-        (layout_id, None)
+        (layout_id, memo)
     }
 
     fn prepaint(
@@ -206,33 +210,40 @@ impl Element for EditorLineElement {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
+        request_layout: &mut Self::RequestLayoutState,
         window: &mut Window,
         _cx: &mut App,
     ) -> Self::PrepaintState {
-        let display_text = if self.text.is_empty() {
-            " ".to_string()
-        } else {
-            self.text.clone()
-        };
-        let text_runs = build_gpui_runs(
-            &display_text,
-            &self.runs,
-            self.font_family.clone(),
-            self.text_color,
-        );
         let wrap_w = bounds.size.width.max(px(40.));
-        let wrapped = window
-            .text_system()
-            .shape_text(
-                SharedString::from(display_text),
-                self.font_size,
-                &text_runs,
-                Some(wrap_w),
-                None,
-            )
-            .ok()
-            .and_then(|mut lines| lines.drain(..).next())?;
+        let cached = request_layout.borrow_mut().take().and_then(|(w, wl)| {
+            ((w - wrap_w).abs() < px(0.5)).then_some(wl)
+        });
+        let wrapped = if let Some(wl) = cached {
+            wl
+        } else {
+            let display_text = if self.text.is_empty() {
+                " ".to_string()
+            } else {
+                self.text.clone()
+            };
+            let text_runs = build_gpui_runs(
+                &display_text,
+                &self.runs,
+                self.font_family.clone(),
+                self.text_color,
+            );
+            window
+                .text_system()
+                .shape_text(
+                    SharedString::from(display_text),
+                    self.font_size,
+                    &text_runs,
+                    Some(wrap_w),
+                    None,
+                )
+                .ok()
+                .and_then(|mut lines| lines.drain(..).next())?
+        };
 
         self.cache.0.borrow_mut().insert(
             self.row,

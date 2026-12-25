@@ -27,7 +27,23 @@ impl GrapheneApp {
             Vec::new()
         };
         let ac_sel = self.ac_selected.min(suggestions.len().saturating_sub(1));
-        let code_runs_map = build_fenced_code_runs(&self.buffer.lines, self.dark_mode);
+        let buf_hash = crate::syntax::lines_hash(&self.buffer.lines);
+        let code_runs_map = {
+            let mut cache = self.syntax_cache.borrow_mut();
+            if let Some((h, d, ref map)) = *cache {
+                if h == buf_hash && d == self.dark_mode {
+                    map.clone()
+                } else {
+                    let built = build_fenced_code_runs(&self.buffer.lines, self.dark_mode);
+                    *cache = Some((buf_hash, self.dark_mode, built.clone()));
+                    built
+                }
+            } else {
+                let built = build_fenced_code_runs(&self.buffer.lines, self.dark_mode);
+                *cache = Some((buf_hash, self.dark_mode, built.clone()));
+                built
+            }
+        };
         let find_matches = if self.find_open && !self.find_query.is_empty() {
             self.buffer.find_matches(&self.find_query)
         } else {
