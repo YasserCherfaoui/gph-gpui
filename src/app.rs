@@ -164,6 +164,7 @@ pub struct GrapheneApp {
     pub(crate) sort_mode: SortMode,
     pub(crate) theme_config: ThemeConfig,
     pub(crate) ai_config: gph_core::ai::AiConfig,
+    pub(crate) ai_proofread_edits: Vec<gph_core::ai::writing::ProofreadEdit>,
     pub(crate) show_settings: bool,
     pub(crate) show_graph: bool,
     pub(crate) graph_local_only: bool,
@@ -257,6 +258,7 @@ impl GrapheneApp {
             sort_mode: SortMode::Alpha,
             theme_config,
             ai_config: gph_core::ai::AiConfig::load_global(),
+            ai_proofread_edits: Vec::new(),
             show_settings: false,
             show_graph: false,
             graph_local_only: false,
@@ -694,6 +696,7 @@ impl GrapheneApp {
             ("search", "Search Vault", "Cmd+K"),
             ("switcher", "Quick Switcher", "Cmd+O"),
             ("graph", "Toggle Graph View", ""),
+            ("ai-proofread", "AI: Proofread Active Note", ""),
             ("settings", "Appearance & Theme Settings", ""),
             ("theme", "Toggle Dark / Light Mode", ""),
             ("left", "Toggle Left Sidebar", ""),
@@ -738,6 +741,9 @@ impl GrapheneApp {
                 self.focus_area = FocusArea::QuickSwitcher;
             }
             "graph" => self.show_graph = !self.show_graph,
+            "ai-proofread" => {
+                self.status = "Use AI Proofread from Command Palette".to_string();
+            }
             "settings" => self.show_settings = !self.show_settings,
             "theme" => {
                 self.dark_mode = !self.dark_mode;
@@ -773,6 +779,55 @@ impl GrapheneApp {
             }
             _ => {}
         }
+    }
+
+    pub(crate) fn run_ai_proofread(&mut self, cx: &mut Context<Self>) {
+        let Some(rel) = self.active_path.clone() else {
+            self.status = "No active note to proofread".to_string();
+            return;
+        };
+        let markdown = self.buffer.to_markdown();
+        let ai_cfg = self.ai_config.clone();
+        let ignored = self.vault.config().ignored_dirs.clone();
+        let guard = gph_core::ai::ContextGuard::new(ignored, ai_cfg.ai_ignore.clone());
+        if !guard.is_allowed(&rel, &markdown) {
+            self.status = "AI blocked by privacy rules (ai: false or ai_ignore)".to_string();
+            return;
+        }
+        let vault_root = self.vault.root().to_path_buf();
+        self.status = "AI proofreading…".to_string();
+        let task = cx.background_executor().spawn(async move {
+            let (provider, model) =
+                gph_core::ai::build_provider(&ai_cfg, gph_core::ai::AiTask::Proofread)?;
+            let style = gph_core::ai::writing::load_style_guide(&vault_root);
+            gph_core::ai::writing::proofread_text(
+                provider.as_ref(),
+                &model,
+                &markdown,
+                style.as_deref(),
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(pr) => {
+                        let count = pr.edits.len();
+                        app.ai_proofread_edits = pr.edits;
+                        app.status = if count == 0 {
+                            "AI proofread: no edits suggested".to_string()
+                        } else {
+                            format!("AI proofread: {count} suggestion(s)")
+                        };
+                    }
+                    Err(err) => {
+                        app.status = format!("AI proofread error: {err}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn save_active_note(&mut self) {
@@ -3424,6 +3479,150 @@ impl Render for GrapheneApp {
                             .flex()
                             .flex_col()
                             .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .mb_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(MUTED))
+                                            .child("AI TOOLS"),
+                                    )
+                                    .child(action_btn("ai-proofread-btn", "Proofread").on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.run_ai_proofread(cx);
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                            .when(!self.ai_proofread_edits.is_empty(), |el| {
+                                let edits = self.ai_proofread_edits.clone();
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .mb_2()
+                                        .children(edits.into_iter().enumerate().map(|(ei, ed)| {
+                                            let accept_ed = ed.clone();
+                                            div()
+                                                .p_2()
+                                                .rounded_md()
+                                                .bg(rgb(pal.bg))
+                                                .border_1()
+                                                .border_color(rgb(pal.border))
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .text_xs()
+                                                .child(
+                                                    div()
+                                                        .text_color(rgb(pal.muted))
+                                                        .child(SharedString::from(ed.reason)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_color(rgb(0xf87171))
+                                                        .child(SharedString::from(format!(
+                                                            "- {}",
+                                                            ed.original
+                                                        ))),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_color(rgb(0x4ade80))
+                                                        .child(SharedString::from(format!(
+                                                            "+ {}",
+                                                            ed.replacement
+                                                        ))),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .id(("ai-acc", ei))
+                                                                .px_2()
+                                                                .py_1()
+                                                                .rounded_md()
+                                                                .bg(rgb(pal.bg_hover))
+                                                                .border_1()
+                                                                .border_color(rgb(pal.border))
+                                                                .text_xs()
+                                                                .text_color(rgb(0x4ade80))
+                                                                .cursor_pointer()
+                                                                .hover(|s| s.border_color(rgb(pal.accent)))
+                                                                .child("Accept")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        let matches = this
+                                                                            .buffer
+                                                                            .find_matches(
+                                                                                &accept_ed.original,
+                                                                            );
+                                                                        if let Some(&(r, s, e)) =
+                                                                            matches.first()
+                                                                        {
+                                                                            this.buffer
+                                                                                .replace_match(
+                                                                                    r,
+                                                                                    s,
+                                                                                    e,
+                                                                                    &accept_ed
+                                                                                        .replacement,
+                                                                                );
+                                                                            this.mark_edited();
+                                                                        }
+                                                                        if ei
+                                                                            < this
+                                                                                .ai_proofread_edits
+                                                                                .len()
+                                                                        {
+                                                                            this.ai_proofread_edits
+                                                                                .remove(ei);
+                                                                        }
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id(("ai-rej", ei))
+                                                                .px_2()
+                                                                .py_1()
+                                                                .rounded_md()
+                                                                .bg(rgb(pal.bg_hover))
+                                                                .border_1()
+                                                                .border_color(rgb(pal.border))
+                                                                .text_xs()
+                                                                .text_color(rgb(0xf87171))
+                                                                .cursor_pointer()
+                                                                .hover(|s| s.border_color(rgb(pal.accent)))
+                                                                .child("Reject")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        if ei
+                                                                            < this
+                                                                                .ai_proofread_edits
+                                                                                .len()
+                                                                        {
+                                                                            this.ai_proofread_edits
+                                                                                .remove(ei);
+                                                                        }
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        ),
+                                                )
+                                        })),
+                                )
+                            })
                             .child(
                                 div()
                                     .text_xs()
