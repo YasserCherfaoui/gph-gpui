@@ -165,6 +165,8 @@ pub struct GrapheneApp {
     pub(crate) theme_config: ThemeConfig,
     pub(crate) ai_config: gph_core::ai::AiConfig,
     pub(crate) ai_proofread_edits: Vec<gph_core::ai::writing::ProofreadEdit>,
+    pub(crate) ai_verify_result: Option<gph_core::ai::verify::VerifyResult>,
+    pub(crate) ai_verify_on_save: bool,
     pub(crate) show_settings: bool,
     pub(crate) show_graph: bool,
     pub(crate) graph_local_only: bool,
@@ -259,6 +261,8 @@ impl GrapheneApp {
             theme_config,
             ai_config: gph_core::ai::AiConfig::load_global(),
             ai_proofread_edits: Vec::new(),
+            ai_verify_result: None,
+            ai_verify_on_save: false,
             show_settings: false,
             show_graph: false,
             graph_local_only: false,
@@ -779,6 +783,45 @@ impl GrapheneApp {
             }
             _ => {}
         }
+    }
+
+    pub(crate) fn run_ai_verify(&mut self, cx: &mut Context<Self>) {
+        let Some(rel) = self.active_path.clone() else {
+            self.status = "No active note to verify".to_string();
+            return;
+        };
+        let markdown = self.buffer.to_markdown();
+        let ai_cfg = self.ai_config.clone();
+        let ignored = self.vault.config().ignored_dirs.clone();
+        let guard = gph_core::ai::ContextGuard::new(ignored, ai_cfg.ai_ignore.clone());
+        if !guard.is_allowed(&rel, &markdown) {
+            self.status = "AI blocked by privacy rules (ai: false or ai_ignore)".to_string();
+            return;
+        }
+        let use_web = ai_cfg.grounding_default;
+        self.status = "AI verifying claims…".to_string();
+        let task = cx.background_executor().spawn(async move {
+            let (provider, model) =
+                gph_core::ai::build_provider(&ai_cfg, gph_core::ai::AiTask::FactCheck)?;
+            gph_core::ai::verify::verify_note(provider.as_ref(), &model, &markdown, None, use_web)
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(vr) => {
+                        let count = vr.reports.len();
+                        app.ai_verify_result = Some(vr);
+                        app.status = format!("AI verify: {count} claim(s) reviewed");
+                    }
+                    Err(err) => {
+                        app.status = format!("AI verify error: {err}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn run_ai_proofread(&mut self, cx: &mut Context<Self>) {
@@ -3492,13 +3535,90 @@ impl Render for GrapheneApp {
                                             .text_color(rgb(MUTED))
                                             .child("AI TOOLS"),
                                     )
-                                    .child(action_btn("ai-proofread-btn", "Proofread").on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            this.run_ai_proofread(cx);
-                                            cx.notify();
-                                        }),
-                                    )),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap_1()
+                                            .child(action_btn("ai-proofread-btn", "Proofread").on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.run_ai_proofread(cx);
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                            .child(action_btn("ai-verify-btn", "Verify").on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.run_ai_verify(cx);
+                                                    cx.notify();
+                                                }),
+                                            )),
+                                    ),
                             )
+                            .when_some(self.ai_verify_result.clone(), |el, vr| {
+                                let mut all_sources = Vec::new();
+                                for r in &vr.reports {
+                                    for s in &r.sources {
+                                        if !all_sources.iter().any(|x: &gph_core::ai::GroundingSource| x.url == s.url) {
+                                            all_sources.push(s.clone());
+                                        }
+                                    }
+                                }
+                                let sources_for_btn = all_sources.clone();
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .mb_2()
+                                        .when(!all_sources.is_empty(), |box_el| {
+                                            box_el.child(
+                                                action_btn("ai-insert-src", "Insert Sources")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let sec = gph_core::ai::verify::format_sources_section(&sources_for_btn);
+                                                        this.buffer.move_doc_end(false);
+                                                        this.buffer.insert_str(&sec);
+                                                        this.mark_edited();
+                                                        this.status = format!("Inserted {} source(s)", sources_for_btn.len());
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        })
+                                        .children(vr.reports.into_iter().map(|rep| {
+                                            let badge_col = match rep.verdict {
+                                                gph_core::ai::verify::ClaimVerdict::Supported => 0x4ade80,
+                                                gph_core::ai::verify::ClaimVerdict::PartiallySupported => 0xfbbf24,
+                                                gph_core::ai::verify::ClaimVerdict::Disputed => 0xf87171,
+                                                gph_core::ai::verify::ClaimVerdict::InsufficientEvidence => 0x94a3b8,
+                                            };
+                                            div()
+                                                .p_2()
+                                                .rounded_md()
+                                                .bg(rgb(pal.bg))
+                                                .border_1()
+                                                .border_color(rgb(pal.border))
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .text_xs()
+                                                .child(
+                                                    div()
+                                                        .text_color(rgb(badge_col))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child(SharedString::from(rep.verdict.label())),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_color(rgb(pal.text))
+                                                        .child(SharedString::from(rep.claim)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_color(rgb(pal.muted))
+                                                        .child(SharedString::from(rep.explanation)),
+                                                )
+                                        })),
+                                )
+                            })
                             .when(!self.ai_proofread_edits.is_empty(), |el| {
                                 let edits = self.ai_proofread_edits.clone();
                                 el.child(

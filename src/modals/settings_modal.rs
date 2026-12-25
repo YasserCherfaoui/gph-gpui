@@ -651,7 +651,35 @@ impl GrapheneApp {
                                                     cx.notify();
                                                 }),
                                             ))
-                                    }),
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .text_xs()
+                                            .text_color(rgb(pal.muted))
+                                            .child("Web grounding & save-time flagging")
+                                            .child(
+                                                action_btn(
+                                                    "st-ai-grounding",
+                                                    if self.ai_config.grounding_default {
+                                                        "Grounding: ON"
+                                                    } else {
+                                                        "Grounding: OFF"
+                                                    },
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.ai_config.grounding_default =
+                                                        !this.ai_config.grounding_default;
+                                                    let _ = this.ai_config.save_global();
+                                                    this.ai_verify_on_save =
+                                                        this.ai_config.grounding_default;
+                                                    cx.notify();
+                                                })),
+                                            ),
+                                    ),
                             ),
                     )
                     // Footer
